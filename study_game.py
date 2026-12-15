@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""
+Study game for two players who speak different languages.
+
+A flash card is read aloud in both languages, each player answers out loud for up
+to 20 seconds (or what the card allows), and the answers are translated into a common language and judged.
+The players win a point when both match the card's answer and each other.
+
+Usage:
+    pipenv run start
+
+Requires OPENAI_API_KEY in the environment (or in a .env file next to this
+script; `pipenv run` loads it automatically).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import queue
+import random
+import sys
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import tkinter as tk
+from tkinter import messagebox
+
+from game_ai import GameAI
+from game_store import DEFAULT_SECONDS, Card, Deck, Store, Verdict
+from game_audio import LANG_NAMES, SAMPLE_RATE, AudioSource, SourceChoice, list_microphones
+from sound import TURN_PHRASES, Mixer, miss_sound, music_loop, point_sound, turn_sound
+
+BG, PANEL = "#111111", "#1c1c1c"
+FG, GREY = "#ffffff", "#a8a8a8"
+GREEN, ORANGE, RED = "#7ddc7d", "#ffb74d", "#ff7961"
+BTN_BG, BTN_OFF = "#2a2a2a", "#555555"
+
+
+def button(parent, text: str, command, primary: bool = False) -> tk.Label:
+    """A flat clickable label (tk.Button ignores colours on macOS)."""
+    btn = tk.Label(parent, text=text, padx=14, pady=6, font=("Helvetica", -16))
+    btn.command, btn.primary = command, primary
+    btn.bind("<Button-1>", lambda _e: btn.enabled and btn.command())
+    set_enabled(btn, True)
+    return btn
+
+
+def set_enabled(btn: tk.Label, enabled: bool) -> None:
+    btn.enabled = enabled
+    bg, fg = (GREEN, BG) if btn.primary and enabled else (BTN_BG, FG if enabled else BTN_OFF)
+    btn.configure(bg=bg, fg=fg, cursor="hand2" if enabled else "arrow")
+
+
+def label(parent, text: str = "", size: int = 16, fg: str = FG, bold: bool = False) -> tk.Label:
+    font = ("Helvetica", -size, "bold") if bold else ("Helvetica", -size)
+    return tk.Label(parent, text=text, bg=BG, fg=fg, font=font, anchor="w", justify="left")
+
+
+def music_button(parent, app: "App") -> tk.Label:
+    def text() -> str:
+        return f"♫ Music: {'on' if app.mixer.music_on else 'off'}"
+
+    def toggle() -> None:
+        app.toggle_music()
+        btn.configure(text=text())
+
+    btn = button(parent, text(), toggle)
+    return btn
+
+
+class Picker:
+    """A button showing the chosen option that opens a menu of the others."""
+
+    def __init__(self, parent, options: dict[str, str], value: str):
+        self.options, self.value = options, value
+        self.widget = button(parent, "", self._open)
+        self._show()
+
+    def _show(self) -> None:
+        self.widget.configure(text=f"{self.options[self.value]} ▾")
+
+    def _open(self) -> None:
+        menu = tk.Menu(self.widget, tearoff=0)
+        for key, name in self.options.items():
+            menu.add_command(label=("✓ " if key == self.value else "    ") + name,
+                             command=lambda k=key: self._choose(k))
+        try:
+            menu.tk_popup(self.widget.winfo_rootx(),
+                          self.widget.winfo_rooty() + self.widget.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _choose(self, key: str) -> None:
+        self.value = key
+        self._show()
+
+
+class SetupScreen(tk.Frame):
+    def __init__(self, app: "App"):
+        super().__init__(app.root, bg=BG)
+        self.app = app
+        store = app.store
+        label(self, "Study together", 30, bold=True).pack(anchor="w", pady=(0, 16))
+
+        languages = dict(sorted(LANG_NAMES.items(), key=lambda kv: kv[1]))
+        form = tk.Frame(self, bg=BG)
+        form.pack(anchor="w")
+        self.pickers = {}
+        rows = (("p1", "Player 1 speaks", "en"), ("p2", "Player 2 speaks", "es"),
+                ("common", "Compare answers in", "en"))
+        for row, (key, text, default) in enumerate(rows):
+            saved = store.get_setting(key, default)
+            self.pickers[key] = Picker(form, languages, saved if saved in LANG_NAMES else default)
+            self._row(form, row, text, self.pickers[key])
+
+        self.sources = {c.label: c for c in app.microphones}
+        saved = store.get_setting("microphone")
+        names = {name: name for name in self.sources}
+        self.mic = Picker(form, names, saved if saved in names else next(iter(names)))
+        self._row(form, len(rows), "Microphone", self.mic)
+
+        self.count = label(self, "", fg=GREY)
+        self.count.pack(anchor="w", pady=(16, 8))
+        buttons = tk.Frame(self, bg=BG)
+        buttons.pack(anchor="w")
+        self.start_btn = button(buttons, "Start studying", self.start, primary=True)
+        self.start_btn.pack(side="left")
+        button(buttons, "Edit cards", app.show_editor).pack(side="left", padx=8)
+        music_button(buttons, app).pack(side="left")
+        self.refresh()
+
+    @staticmethod
+    def _row(form, row: int, text: str, picker: Picker) -> None:
+        label(form, text).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 16))
+        picker.widget.grid(row=row, column=1, sticky="w", pady=4)
+
+    def refresh(self) -> None:
+        n = len(self.app.store.cards())
+        self.count.configure(text=f"{n} card{'' if n == 1 else 's'} saved"
+                             + ("" if n else ". Add some with Edit cards."))
+        set_enabled(self.start_btn, n > 0)
+
+    def start(self) -> None:
+        for key, picker in self.pickers.items():
+            self.app.store.set_setting(key, picker.value)
+        self.app.store.set_setting("microphone", self.mic.value)
+        self.app.show_game((self.pickers["p1"].value, self.pickers["p2"].value),
+                           self.pickers["common"].value, self.sources[self.mic.value])
+
+
+class EditorScreen(tk.Frame):
+    """Lists the saved cards; the fields below add a new one or edit the selected one."""
+
+    def __init__(self, app: "App"):
+        super().__init__(app.root, bg=BG)
+        self.app = app
+        self.editing: Card | None = None
+        self.cards: list[Card] = []
+
+        header = tk.Frame(self, bg=BG)
+        header.pack(fill="x")
+        label(header, "Flash cards", 24, bold=True).pack(side="left")
+        button(header, "◀ Back", self.back).pack(side="right")
+
+        # Packed from the bottom up so the card list takes whatever height is left.
+        buttons = tk.Frame(self, bg=BG)
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
+        self.save_btn = button(buttons, "Add card", self.save, primary=True)
+        self.save_btn.pack(side="left")
+        button(buttons, "New card", self.clear).pack(side="left", padx=8)
+        self.delete_btn = button(buttons, "Delete", self.delete)
+        self.delete_btn.pack(side="left")
+        self.note = label(buttons, "", fg=GREY)
+        self.note.pack(side="left", padx=12)
+
+        timer = tk.Frame(self, bg=BG)
+        timer.pack(side="bottom", fill="x", pady=(8, 0))
+        label(timer, "Seconds to answer", 13, GREY).pack(side="left")
+        self.seconds = tk.Entry(
+            timer, width=5, bg=PANEL, fg=FG, insertbackground=FG, borderwidth=0,
+            highlightthickness=1, highlightbackground=BTN_BG, highlightcolor=GREEN,
+            font=("Helvetica", -15), justify="center")
+        self.seconds.pack(side="left", padx=8, ipady=3)
+
+        self.answer = self._field("Answer")
+        self.question = self._field("Question")
+
+        self.listbox = tk.Listbox(
+            self, bg=PANEL, fg=FG, selectbackground="#3a5a3a", selectforeground=FG,
+            highlightthickness=0, borderwidth=0, font=("Helvetica", -15), activestyle="none",
+            exportselection=False)
+        self.listbox.pack(fill="both", expand=True, pady=10)
+        self.listbox.bind("<<ListboxSelect>>", self.select)
+        self.reload()
+        self._fill(None)
+        self.question.focus_set()
+
+    def _field(self, title: str) -> tk.Text:
+        text = tk.Text(self, height=3, wrap="word", bg=PANEL, fg=FG, insertbackground=FG,
+                       highlightthickness=1, highlightbackground=BTN_BG, highlightcolor=GREEN,
+                       borderwidth=0, padx=8, pady=6, font=("Helvetica", -15), undo=True)
+        text.pack(side="bottom", fill="x")
+        label(self, title, 13, GREY).pack(side="bottom", anchor="w", pady=(6, 2))
+
+        def focus_next(event):
+            event.widget.tk_focusNext().focus_set()
+            return "break"
+
+        text.bind("<Tab>", focus_next)
+        return text
+
+    def reload(self) -> None:
+        self.cards = self.app.store.cards()
+        self.listbox.delete(0, "end")
+        for c in self.cards:
+            missed = f"   (missed {c.wrong_count}×)" if c.wrong_count else ""
+            timer = f"   [{c.seconds}s]" if c.seconds != DEFAULT_SECONDS else ""
+            self.listbox.insert("end", " ".join(c.question.split()) + timer + missed)
+
+    def _values(self) -> tuple[str, str, str]:
+        return (self.question.get("1.0", "end").strip(), self.answer.get("1.0", "end").strip(),
+                self.seconds.get().strip())
+
+    def _fill(self, card: Card | None) -> None:
+        self.editing = card
+        for field, value in ((self.question, card.question if card else ""),
+                             (self.answer, card.answer if card else "")):
+            field.delete("1.0", "end")
+            field.insert("1.0", value)
+            field.edit_reset()
+        self.seconds.delete(0, "end")
+        self.seconds.insert(0, str(card.seconds if card else DEFAULT_SECONDS))
+        self.save_btn.configure(text="Save changes" if card else "Add card")
+        set_enabled(self.delete_btn, card is not None)
+
+    def _unsaved(self) -> bool:
+        card = self.editing
+        before = ((card.question, card.answer, str(card.seconds)) if card
+                  else ("", "", str(DEFAULT_SECONDS)))
+        return self._values() != before
+
+    def _ok_to_discard(self) -> bool:
+        return not self._unsaved() or messagebox.askyesno(
+            "Unsaved card", "Throw away what you typed?", parent=self)
+
+    def select(self, _event=None) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        card = self.cards[sel[0]]
+        if self.editing and card.id == self.editing.id:
+            return
+        if not self._ok_to_discard():
+            return
+        self.note.configure(text="")
+        self._fill(card)
+
+    def clear(self) -> None:
+        if not self._ok_to_discard():
+            return
+        self.listbox.selection_clear(0, "end")
+        self.note.configure(text="")
+        self._fill(None)
+        self.question.focus_set()
+
+    def save(self) -> None:
+        store = self.app.store
+        adding = self.editing is None
+        try:
+            if adding:
+                store.add_card(*self._values())
+            else:
+                store.update_card(self.editing.id, *self._values())
+        except ValueError as e:
+            self.note.configure(text=str(e), fg=ORANGE)
+            return
+        self.reload()
+        self._fill(None)
+        self.listbox.see("end" if adding else 0)
+        self.note.configure(text="Card added." if adding else "Saved.", fg=GREEN)
+        self.question.focus_set()
+
+    def delete(self) -> None:
+        if self.editing and messagebox.askyesno("Delete card", "Delete this card?", parent=self):
+            self.app.store.delete_card(self.editing.id)
+            self.reload()
+            self._fill(None)
+            self.note.configure(text="Card deleted.", fg=GREY)
+
+    def back(self) -> None:
+        if self._ok_to_discard():
+            self.app.show_setup()
+
+
+class GameScreen(tk.Frame):
+    """One run through the deck.
+
+    A round goes: reading -> ready -> announcing -> recording for one player, the
+    same for the other (who goes first is random), then judging -> result. Network
+    and audio work happens on threads that post back with `_post`; anything from an
+    earlier round is ignored.
+    """
+
+    def __init__(self, app: "App", languages: tuple[str, str], common: str, source: SourceChoice):
+        super().__init__(app.root, bg=BG)
+        self.app, self.languages, self.common = app, languages, common
+        self.events: queue.Queue = queue.Queue()
+        self.closed = False
+        self.round = 0
+        self.translations: dict[tuple[int, str, str], str] = {}  # (card, question, language)
+        self.deck = Deck([c.id for c in app.store.cards()])
+        self.card: Card | None = None
+
+        self.record_lock = threading.Lock()
+        self.blocks: list[np.ndarray] | None = None  # a list only while recording
+        self.record_started = 0.0
+        self.order = [0, 1]  # which player answers first and second on this card
+        self.clips: dict[int, np.ndarray] = {}  # by player
+        self.stop_sound = threading.Event()
+        self.reader: threading.Thread | None = None
+        self.spoken: list[np.ndarray] = []  # the question as audio, for Replay
+
+        header = tk.Frame(self, bg=BG)
+        header.pack(fill="x")
+        self.score = label(header, "", 18, bold=True)
+        self.score.pack(side="left")
+        button(header, "End game", app.show_setup).pack(side="right")
+        music_button(header, app).pack(side="right", padx=8)
+
+        footer = tk.Frame(self, bg=BG)
+        footer.pack(side="bottom", fill="x", pady=(8, 0))
+        self.main_btn = button(footer, "", lambda: None, primary=True)
+        self.main_btn.pack(side="left")
+        self.replay_btn = button(footer, "🔊 Replay", self.replay)
+        self.replay_btn.pack(side="left", padx=8)
+        self.status = label(self, "", 15, GREY)
+        self.status.pack(side="bottom", fill="x")
+        self.status.bind("<Configure>",
+                         lambda e: self.status.configure(wraplength=max(200, e.width - 8)))
+        self.timer = label(self, "", 44, ORANGE, bold=True)
+        self.timer.pack(side="bottom", anchor="w")
+
+        self.body = tk.Text(self, wrap="word", bg=BG, fg=FG, borderwidth=0, highlightthickness=0,
+                            padx=0, pady=10, cursor="arrow", state="disabled", height=1)
+        self.body.pack(fill="both", expand=True)
+        for tag, size, colour, bold in (
+                ("question", 28, FG, True), ("heading", 20, FG, True), ("text", 17, FG, False),
+                ("small", 14, GREY, False), ("missed", 15, ORANGE, True),
+                ("good", 26, GREEN, True), ("bad", 26, RED, True)):
+            font = ("Helvetica", -size, "bold") if bold else ("Helvetica", -size)
+            self.body.tag_configure(tag, font=font, foreground=colour, spacing3=6)
+
+        self.mic_stop = threading.Event()
+        self.mic = AudioSource(source, self._on_block,
+                               lambda ok, msg: self._post(None, self._mic_status, ok, msg))
+        try:
+            self.mic.open()
+        except Exception as e:
+            self.status.configure(text=f"⚠ Could not open the microphone: {e}", fg=RED)
+        threading.Thread(target=self.mic.watch, args=(self.mic_stop,), daemon=True).start()
+        threading.Thread(target=self._prepare_turn_voices, daemon=True).start()
+        self.after(50, self._poll)
+        self.next_card()
+
+    # -- threads ------------------------------------------------------------- #
+
+    def _post(self, round_id: int | None, fn, *args) -> None:
+        """Run fn(*args) on the UI thread, unless its round is over."""
+        self.events.put((round_id, fn, args))
+
+    def _poll(self) -> None:
+        while not self.closed:
+            try:
+                round_id, fn, args = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if round_id is None or round_id == self.round:
+                fn(*args)
+        if not self.closed:
+            self.after(50, self._poll)
+
+    def _on_block(self, block: np.ndarray) -> None:
+        with self.record_lock:
+            if self.blocks is not None:
+                self.blocks.append(block)
+
+    def _mic_status(self, ok: bool, message: str) -> None:
+        self.status.configure(text="" if ok else f"⚠ {message}", fg=GREY if ok else RED)
+
+    def _prepare_turn_voices(self) -> None:
+        """Voices "it's your turn" ahead of time, so turns start without a delay."""
+        for code in set(self.languages):
+            self.app.turn_voice(code)
+
+    def _new_sound(self) -> threading.Event:
+        """Cuts off whatever this screen is playing; the result cuts off the next sound."""
+        self.stop_sound.set()
+        self.stop_sound = threading.Event()
+        return self.stop_sound
+
+    def _player(self) -> int:
+        """Whose turn is next (0 or 1)."""
+        return self.order[len(self.clips)]
+
+    # -- display ------------------------------------------------------------- #
+
+    def _write(self, *parts: tuple[str, str], clear: bool = True) -> None:
+        self.body.configure(state="normal")
+        if clear:
+            self.body.delete("1.0", "end")
+        for text, tag in parts:
+            self.body.insert("end", text + "\n", tag)
+        self.body.configure(state="disabled")
+
+    def _main(self, text: str, command=None) -> None:
+        self.main_btn.command = command
+        self.main_btn.configure(text=text)
+        set_enabled(self.main_btn, command is not None)
+
+    def _show_score(self) -> None:
+        left = len(self.deck.queue)
+        self.score.configure(text=f"Points: {self.deck.points}   ·   Misses: {self.deck.misses}"
+                                  f"   ·   {left} card{'' if left == 1 else 's'} left")
+
+    def _show_card(self) -> None:
+        card = self.card
+        parts = []
+        if card.wrong_count:
+            times = "time" if card.wrong_count == 1 else "times"
+            parts.append((f"Missed {card.wrong_count} {times} before", "missed"))
+        shown = []
+        for code in self.languages:
+            text = self.translations.get((card.id, card.question, code))
+            if text and text not in shown:
+                shown.append(text)
+                parts.append((LANG_NAMES[code], "small"))
+                parts.append((text, "question"))
+        if not shown:
+            parts.append((card.question, "question"))
+        parts.append((f"⏱ {card.seconds} seconds to answer", "small"))
+        first = self.order[0]
+        parts.append((f"\n🎲 Player {first + 1} ({LANG_NAMES[self.languages[first]]}) answers first",
+                      "heading"))
+        self._write(*parts)
+
+    # -- a round -------------------------------------------------------------- #
+
+    def next_card(self) -> None:
+        self.round += 1
+        card_id = self.deck.current()
+        self._show_score()
+        if card_id is None:
+            return self._finished()
+        self.card = self.app.store.card(card_id)
+        self.order = random.sample((0, 1), 2)
+        self.clips, self.spoken = {}, []
+        self.status.configure(text="")
+        self.timer.configure(text="")
+        self._write(("Getting the card ready…", "small"))
+        self._read(prepare=True)
+
+    def _finished(self) -> None:
+        self._write(("All cards done!", "good"),
+                    (f"{self.deck.points} points, {self.deck.misses} misses along the way.", "text"))
+        self.timer.configure(text="")
+        self.status.configure(text="")
+        set_enabled(self.replay_btn, False)
+        self._main("Play again", lambda: self.app.restart_game())
+
+    def replay(self) -> None:
+        self._read(prepare=not self.spoken)  # try again if it failed the first time
+
+    def _read(self, prepare: bool) -> None:
+        """Reads the question aloud, first translating and voicing it if `prepare`."""
+        stop = self._new_sound()
+        self._main("Reading the question…")
+        set_enabled(self.replay_btn, False)
+        round_id, card, ai = self.round, self.card, self.app.ai
+        languages = list(dict.fromkeys(self.languages))
+        known = dict(self.translations)
+
+        def work() -> None:
+            spoken = list(self.spoken)
+            try:
+                if prepare:
+                    texts = []
+                    for code in languages:
+                        key = (card.id, card.question, code)
+                        text = known.get(key) or ai.translate(card.question, code)
+                        self._post(round_id, self.translations.__setitem__, key, text)
+                        texts.append(text)
+                    self._post(round_id, self._show_card)
+                    spoken = [ai.speech(t) for t in dict.fromkeys(texts)]
+                    self._post(round_id, setattr, self, "spoken", spoken)
+                for audio in spoken:
+                    if stop.is_set():
+                        break
+                    self.app.mixer.play(audio, stop)
+                    stop.wait(0.4)
+            except Exception as e:
+                print(f"reading the question failed: {e!r}", file=sys.stderr)
+                self._post(round_id, self._reading_failed, str(e))
+            self._post(round_id, self._ready)
+
+        self.reader = threading.Thread(target=work, daemon=True)
+        self.reader.start()
+
+    def _reading_failed(self, message: str) -> None:
+        self._show_card()
+        self.status.configure(text=f"⚠ Couldn't read the question aloud: {message[:150]}", fg=ORANGE)
+
+    def _ready(self) -> None:
+        """Waiting for the next player to press Start."""
+        player = self._player()
+        self._main(f"Start Player {player + 1}  ({LANG_NAMES[self.languages[player]]})",
+                   self.start_turn)
+        set_enabled(self.replay_btn, True)
+        self.timer.configure(text="")
+
+    def start_turn(self) -> None:
+        """Plays the turn sound and "it's your turn", then starts recording."""
+        player = self._player()
+        stop = self._new_sound()
+        self.app.mixer.held = True  # no music until the answer is recorded
+        self._main(f"Get ready, Player {player + 1}…")
+        set_enabled(self.replay_btn, False)
+        self.status.configure(text="")
+        round_id, language = self.round, self.languages[player]
+
+        def work() -> None:
+            self.app.mixer.play(turn_sound(), stop)
+            voice = self.app.turn_voice(language)
+            if voice is not None:
+                self.app.mixer.play(voice, stop)
+            if not stop.is_set():
+                self._post(round_id, self.start_recording)
+
+        self.reader = threading.Thread(target=work, daemon=True)
+        self.reader.start()
+
+    def start_recording(self) -> None:
+        with self.record_lock:
+            self.blocks = []
+        self.record_started = time.monotonic()
+        self.status.configure(text=f"🔴 Player {self._player() + 1}, say your answer", fg=RED)
+        self._main("Done", self.stop_recording)
+        self._tick(self.round, self.record_started)
+
+    def _tick(self, round_id: int, started: float) -> None:
+        if self.closed or round_id != self.round or started != self.record_started \
+                or self.blocks is None:
+            return
+        left = self.card.seconds - (time.monotonic() - started)
+        if left <= 0:
+            return self.stop_recording()
+        self.timer.configure(text=f"{int(left) + 1}")
+        self.after(100, self._tick, round_id, started)
+
+    def stop_recording(self) -> None:
+        with self.record_lock:
+            blocks, self.blocks = self.blocks, None
+        if blocks is None:
+            return
+        self.app.mixer.held = False
+        elapsed = time.monotonic() - self.record_started
+        audio = np.concatenate(blocks) if blocks else np.zeros(0, dtype=np.float32)
+        self.timer.configure(text="")
+        # A broken or blocked mic delivers little or nothing (macOS gives pure zeros
+        # without permission). That is not the player's miss, so the turn is redone.
+        if len(audio) < 0.5 * elapsed * SAMPLE_RATE or (elapsed > 0.5 and not np.any(audio)):
+            self.status.configure(
+                text="⚠ No sound came from the microphone, so that turn didn't count. Check it "
+                     "and its permission in System Settings, then try again.", fg=RED)
+            return self._ready()
+        self.clips[self._player()] = audio
+        self.status.configure(text="")
+        if len(self.clips) < 2:
+            self._ready()
+        else:
+            self.judge()
+
+    def judge(self) -> None:
+        self._main("Checking answers…")
+        set_enabled(self.replay_btn, False)
+        self.status.configure(text="Translating and comparing…", fg=GREY)
+        round_id, card, ai = self.round, self.card, self.app.ai
+        clips = [self.clips[0], self.clips[1]]  # in player order, whoever went first
+        languages, common = self.languages, self.common
+
+        def work() -> None:
+            try:
+                said = tuple(ai.transcribe(clip, code) for clip, code in zip(clips, languages))
+                verdict = ai.judge(card, said, languages, common)
+            except Exception as e:
+                print(f"checking answers failed: {e!r}", file=sys.stderr)
+                self._post(round_id, self._judge_failed, str(e))
+            else:
+                self._post(round_id, self._show_verdict, verdict)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _judge_failed(self, message: str) -> None:
+        self.status.configure(
+            text=f"⚠ Couldn't check the answers (nothing was counted): {message[:150]}", fg=ORANGE)
+        self._main("Retry", self.judge)
+
+    def _show_verdict(self, v: Verdict) -> None:
+        card = self.card
+        self.app.store.record_attempt(card, v)
+        self.deck.finish_current(v.point)
+        sound = point_sound() if v.point else miss_sound()
+        threading.Thread(target=self.app.mixer.play, args=(sound, self._new_sound()),
+                         daemon=True).start()
+        self._show_score()
+        misses = self.app.store.card(card.id).wrong_count
+        times = "time" if misses == 1 else "times"
+        parts = [("✔ Point!" if v.point else f"✘ No point. Missed {misses} {times}.",
+                  "good" if v.point else "bad")]
+        if v.reason:
+            parts.append((v.reason, "text"))
+        for n, p in enumerate((v.p1, v.p2), 1):
+            mark = "✔ correct" if p.correct else "✘ not correct"
+            parts.append((f"\nPlayer {n}: {mark}", "heading"))
+            if p.said:
+                parts.append((p.translation, "text"))
+                if p.language != self.common:
+                    parts.append((f"{LANG_NAMES[p.language]}: {p.said}", "small"))
+            else:
+                parts.append(("(no answer heard)", "small"))
+        parts.append(("\nCard answer", "heading"))
+        parts.append((v.card_answer_translation or card.answer, "text"))
+        if v.card_answer_translation and v.card_answer_translation != card.answer:
+            parts.append((card.answer, "small"))
+        parts.append((f"\nQuestion: {card.question}", "small"))
+        self._write(*parts)
+        self.status.configure(text="")
+        self._main("Next card ▶" if self.deck.queue else "See the score ▶", self.next_card)
+
+    def close(self) -> None:
+        self.closed = True
+        self.stop_sound.set()
+        self.app.mixer.held = False
+        if self.reader is not None:
+            self.reader.join(timeout=1.0)
+        self.mic_stop.set()
+        self.mic.close()
+
+
+class App:
+    def __init__(self, root: tk.Tk, store: Store, ai: GameAI, microphones: list[SourceChoice],
+                 mixer: Mixer):
+        self.root, self.store, self.ai, self.microphones = root, store, ai, microphones
+        self.mixer = mixer
+        self.turn_voices: dict[str, np.ndarray] = {}  # language -> "it's your turn"
+        self.screen: tk.Frame | None = None
+        self.game_args: tuple | None = None
+        self.show_setup()
+
+    def turn_voice(self, language: str) -> np.ndarray | None:
+        """"It's your turn" spoken in `language`, or None if it can't be made. Any thread."""
+        if language not in self.turn_voices:
+            try:
+                self.turn_voices[language] = self.ai.speech(TURN_PHRASES[language])
+            except Exception as e:
+                print(f"could not voice the turn announcement: {e!r}", file=sys.stderr)
+        return self.turn_voices.get(language)
+
+    def toggle_music(self) -> None:
+        self.mixer.music_on = not self.mixer.music_on
+        self.store.set_setting("music", "on" if self.mixer.music_on else "off")
+
+    def _show(self, make) -> None:
+        if isinstance(self.screen, GameScreen):
+            self.screen.close()
+        if self.screen is not None:
+            self.screen.destroy()
+        self.screen = make()
+        self.screen.pack(fill="both", expand=True, padx=24, pady=18)
+
+    def show_setup(self) -> None:
+        self._show(lambda: SetupScreen(self))
+
+    def show_editor(self) -> None:
+        self._show(lambda: EditorScreen(self))
+
+    def show_game(self, languages: tuple[str, str], common: str, source: SourceChoice) -> None:
+        self.game_args = (languages, common, source)
+        self._show(lambda: GameScreen(self, *self.game_args))
+
+    def restart_game(self) -> None:
+        self.show_game(*self.game_args)
+
+    def quit(self) -> None:
+        if isinstance(self.screen, EditorScreen) and not self.screen._ok_to_discard():
+            return
+        if isinstance(self.screen, GameScreen):
+            self.screen.close()
+        self.mixer.close()
+        self.store.close()
+        self.root.destroy()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Two-player, two-language flash card study game.")
+    parser.add_argument("--db", default=str(Path(__file__).resolve().parent / "data" / "study.db"),
+                        help="where cards, answers and settings are saved")
+    args = parser.parse_args()
+
+    if not os.getenv("OPENAI_API_KEY"):
+        print("OPENAI_API_KEY is not set (export it or put it in a .env file).", file=sys.stderr)
+        return 1
+    try:
+        microphones = list_microphones()
+    except Exception as e:
+        print(f"Could not list microphones: {e}", file=sys.stderr)
+        return 1
+    if not microphones:
+        print("No microphone found.", file=sys.stderr)
+        return 1
+
+    root = tk.Tk()
+    root.title("Study together")
+    root.configure(bg=BG)
+    w, h = 860, min(760, root.winfo_screenheight() - 100)
+    root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}+30")
+    root.minsize(640, 560)
+    store = Store(Path(args.db))
+    mixer = Mixer(music_loop(), music_on=store.get_setting("music", "on") == "on")
+    mixer.start()
+    app = App(root, store, GameAI(), microphones, mixer)
+    root.protocol("WM_DELETE_WINDOW", app.quit)
+    root.createcommand("tk::mac::Quit", app.quit)  # ⌘Q
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        app.quit()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,19 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+openai = "*"
+sounddevice = "*"
+numpy = "*"
+silero-vad-lite = "*"
+soundcard = "*"
+
+[dev-packages]
+
+[scripts]
+start = "python study_game.py"
+
+[requires]
+python_version = "3.14"

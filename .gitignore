@@ -1,6 +1,5 @@
-transcripts/
 .env
 __pycache__/
 .envrc
-.DS_Store/
+.DS_Store
 data/
