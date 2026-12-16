@@ -29,6 +29,15 @@ The models can be configured with `STUDY_TRANSLATE_MODEL` (default `gpt-4.1-mini
 - On macOS, allow microphone access for the terminal app in System Settings → Privacy & Security → Microphone.
 - On Linux (Debian/Ubuntu), install Tk and PortAudio with `sudo apt install python3-tk libportaudio2`.
 - On Windows, use the Python installer that includes Tk.
-- If Tk does not load after a Homebrew Python upgrade, recreate the Pipenv environment with a Python build that has working Tk support.
+- If Tk fails to load after Homebrew upgrades Tcl/Tk, rebuild pyenv's Python against Tcl/Tk 8.6, then recreate the Pipenv environment if needed:
+
+  ```bash
+  brew install tcl-tk@8
+  TCLTK_PREFIX="$(brew --prefix tcl-tk@8)"
+  CPPFLAGS="-I$TCLTK_PREFIX/include" \
+  LDFLAGS="-L$TCLTK_PREFIX/lib" \
+  PKG_CONFIG_PATH="$TCLTK_PREFIX/lib/pkgconfig" \
+    pyenv install -f 3.14.2
+  ```
 
 Run the game tests with `pipenv run python -m unittest discover tests`.
