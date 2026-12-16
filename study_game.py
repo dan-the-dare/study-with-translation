@@ -159,6 +159,7 @@ class EditorScreen(tk.Frame):
         self.app = app
         self.editing: Card | None = None
         self.cards: list[Card] = []
+        self.visible_cards: list[Card] = []
 
         header = tk.Frame(self, bg=BG)
         header.pack(fill="x")
@@ -188,6 +189,17 @@ class EditorScreen(tk.Frame):
         self.answer = self._field("Answer")
         self.question = self._field("Question")
 
+        search = tk.Frame(self, bg=BG)
+        search.pack(fill="x", pady=(10, 0))
+        label(search, "Filter cards", 13, GREY).pack(side="left", padx=(0, 8))
+        self.filter_var = tk.StringVar()
+        self.filter_entry = tk.Entry(
+            search, textvariable=self.filter_var, bg=PANEL, fg=FG,
+            insertbackground=FG, borderwidth=0, highlightthickness=1,
+            highlightbackground=BTN_BG, highlightcolor=GREEN, font=("Helvetica", -15))
+        self.filter_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.filter_var.trace_add("write", self._filter_changed)
+
         self.listbox = tk.Listbox(
             self, bg=PANEL, fg=FG, selectbackground="#3a5a3a", selectforeground=FG,
             highlightthickness=0, borderwidth=0, font=("Helvetica", -15), activestyle="none",
@@ -214,8 +226,16 @@ class EditorScreen(tk.Frame):
 
     def reload(self) -> None:
         self.cards = self.app.store.cards()
+        self._filter_changed()
+
+    def _filter_changed(self, *_args) -> None:
+        query = self.filter_var.get().strip().casefold()
+        self.visible_cards = [
+            card for card in self.cards
+            if not query or query in card.question.casefold() or query in card.answer.casefold()
+        ]
         self.listbox.delete(0, "end")
-        for c in self.cards:
+        for c in self.visible_cards:
             missed = f"   (missed {c.wrong_count}×)" if c.wrong_count else ""
             timer = f"   [{c.seconds}s]" if c.seconds != DEFAULT_SECONDS else ""
             self.listbox.insert("end", " ".join(c.question.split()) + timer + missed)
@@ -250,7 +270,7 @@ class EditorScreen(tk.Frame):
         sel = self.listbox.curselection()
         if not sel:
             return
-        card = self.cards[sel[0]]
+        card = self.visible_cards[sel[0]]
         if self.editing and card.id == self.editing.id:
             return
         if not self._ok_to_discard():
