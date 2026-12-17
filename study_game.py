@@ -26,10 +26,11 @@ from pathlib import Path
 
 import numpy as np
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 
 from game_ai import GameAI
-from game_store import DEFAULT_SECONDS, Card, Deck, SoloVerdict, Store, Verdict
+from game_store import (DEFAULT_SECONDS, FIRST_COLLECTION_ID, Card, Deck, SoloVerdict, Store,
+                        Verdict)
 from game_audio import LANG_NAMES, SAMPLE_RATE, AudioSource, SourceChoice, list_microphones
 from music import playlist
 from sound import Mixer, applause_sound, miss_sound, turn_alert
@@ -60,6 +61,18 @@ def label(parent, text: str = "", size: int = 16, fg: str = FG, bold: bool = Fal
     return tk.Label(parent, text=text, bg=BG, fg=fg, font=font, anchor="w", justify="left")
 
 
+def collection_options(store: Store) -> dict[str, str]:
+    """For a Picker, whose keys are strings."""
+    return {str(c.id): c.name for c in store.collections()}
+
+
+def chosen_collection(store: Store) -> str:
+    """The collection last studied or edited, or the first if that one is gone."""
+    options = collection_options(store)
+    saved = store.get_setting("collection")
+    return saved if saved in options else next(iter(options))
+
+
 def music_button(parent, app: "App") -> tk.Label:
     def text() -> str:
         return f"♫ Music: {'on' if app.mixer.music_on else 'off'}"
@@ -79,6 +92,11 @@ class Picker:
         self.options, self.value = options, value
         self.on_change = on_change
         self.widget = button(parent, "", self._open)
+        self._show()
+
+    def set(self, value: str, options: dict[str, str] | None = None) -> None:
+        """Changes what is shown without calling `on_change`."""
+        self.value, self.options = value, options or self.options
         self._show()
 
     def _show(self) -> None:
@@ -145,6 +163,11 @@ class SetupScreen(tk.Frame):
         self._row(form, row, "Microphone", self.mic.widget)
 
         row += 1
+        self.collection = Picker(form, collection_options(store), chosen_collection(store),
+                                 self._choose_collection)
+        self._row(form, row, "Collection", self.collection.widget)
+
+        row += 1
         card_sets = {"all": "All cards", "public": "Only cards without private info"}
         saved = store.get_setting("cards", "all")
         # Anything unrecognised falls back to the set that shows less.
@@ -186,11 +209,17 @@ class SetupScreen(tk.Frame):
                 widget.grid_remove() if solo else widget.grid()
         self.refresh()  # each mode has its own saved game
 
+    def _choose_collection(self) -> None:
+        self.app.store.set_setting("collection", self.collection.value)
+        self.refresh()
+
     def refresh(self) -> None:
-        cards = self.app.store.cards()
+        collection_id = int(self.collection.value)
+        cards = self.app.store.cards(collection_id=collection_id)
         total, public = len(cards), sum(not c.private for c in cards)
-        text = (f"{total} card{'' if total == 1 else 's'} saved, {public} without private info"
-                if total else "0 cards saved. Add some with Edit cards.")
+        text = (f"{total} card{'' if total == 1 else 's'} in this collection,"
+                f" {public} without private info"
+                if total else "No cards in this collection. Add some with Edit cards.")
         usable = total if self.card_set.value == "all" else public
         if total and not usable:
             text += ". Untick them in Edit cards, or study all cards."
@@ -199,9 +228,10 @@ class SetupScreen(tk.Frame):
 
         include_private = self.card_set.value == "all"
         deck = self.app.store.load_game(
-            self.mode.value, [c.id for c in cards if include_private or not c.private])
+            self.mode.value, collection_id,
+            [c.id for c in cards if include_private or not c.private])
         self.start_btn.configure(text="Resume game" if deck else "Start studying")
-        set_enabled(self.reset_btn, bool(self.app.store.get_setting(f"game_{self.mode.value}")))
+        set_enabled(self.reset_btn, self.app.store.has_game(self.mode.value, collection_id))
         left = len(deck.queue) if deck else 0
         self.saved.configure(
             text=f"Game in progress: {deck.points} point{'' if deck.points == 1 else 's'}, "
@@ -211,7 +241,7 @@ class SetupScreen(tk.Frame):
     def reset_game(self) -> None:
         if messagebox.askyesno("New game state",
                                "Forget the game in progress and start over?", parent=self):
-            self.app.store.clear_game(self.mode.value)
+            self.app.store.clear_game(self.mode.value, int(self.collection.value))
             self.refresh()
 
     def start(self) -> None:
@@ -219,12 +249,14 @@ class SetupScreen(tk.Frame):
         store.set_setting("mode", self.mode.value)
         store.set_setting("microphone", self.mic.value)
         store.set_setting("cards", self.card_set.value)
+        store.set_setting("collection", self.collection.value)
+        collection_id = int(self.collection.value)
         include_private = self.card_set.value == "all"
         if self.mode.value == "solo":
             language = self.pickers["solo_language"].value
             store.set_setting("solo_language", language)
             self.app.show_game((language,), language, self.sources[self.mic.value],
-                               include_private=include_private)
+                               include_private=include_private, collection_id=collection_id)
         else:
             for key in ("p1", "p2", "common"):
                 store.set_setting(key, self.pickers[key].value)
@@ -235,7 +267,7 @@ class SetupScreen(tk.Frame):
                 names.append(name or f"Player {key[1]}")
             self.app.show_game((self.pickers["p1"].value, self.pickers["p2"].value),
                                self.pickers["common"].value, self.sources[self.mic.value],
-                               tuple(names), include_private)
+                               tuple(names), include_private, collection_id)
 
 
 class EditorScreen(tk.Frame):
@@ -252,6 +284,18 @@ class EditorScreen(tk.Frame):
         header.pack(fill="x")
         label(header, "Flash cards", 24, bold=True).pack(side="left")
         button(header, "◀ Back", self.back).pack(side="right")
+
+        chooser = tk.Frame(self, bg=BG)
+        chooser.pack(fill="x", pady=(10, 0))
+        label(chooser, "Collection", 13, GREY).pack(side="left", padx=(0, 8))
+        options, current = collection_options(app.store), chosen_collection(app.store)
+        self.shown = int(current)  # the collection whose cards are listed
+        self.collection = Picker(chooser, options, current, self._switch_collection)
+        self.collection.widget.pack(side="left")
+        button(chooser, "New", self.new_collection).pack(side="left", padx=(8, 0))
+        button(chooser, "Rename", self.rename_collection).pack(side="left", padx=8)
+        self.delete_collection_btn = button(chooser, "Delete collection", self.delete_collection)
+        self.delete_collection_btn.pack(side="left")
 
         # Packed from the bottom up so the card list takes whatever height is left.
         buttons = tk.Frame(self, bg=BG)
@@ -275,6 +319,9 @@ class EditorScreen(tk.Frame):
         self.private = True
         self.private_btn = button(timer, "", self._toggle_private)
         self.private_btn.pack(side="left", padx=8)
+        label(timer, "In collection", 13, GREY).pack(side="left", padx=(8, 8))
+        self.card_collection = Picker(timer, options, current)
+        self.card_collection.widget.pack(side="left")
 
         self.answer = self._field("Answer")
         self.question = self._field("Question")
@@ -315,7 +362,9 @@ class EditorScreen(tk.Frame):
         return text
 
     def reload(self) -> None:
-        self.cards = self.app.store.cards()
+        self.cards = self.app.store.cards(collection_id=self.shown)
+        set_enabled(self.delete_collection_btn,
+                    not self.cards and len(self.collection.options) > 1)
         self._filter_changed()
 
     def _filter_changed(self, *_args) -> None:
@@ -331,9 +380,72 @@ class EditorScreen(tk.Frame):
             lock = "🔒 " if c.private else ""
             self.listbox.insert("end", lock + " ".join(c.question.split()) + timer + missed)
 
-    def _values(self) -> tuple[str, str, str, bool]:
+    def _show_collection(self, collection_id: int) -> None:
+        """Lists that collection's cards and starts a new card in it."""
+        self.shown = collection_id
+        self.app.store.set_setting("collection", str(collection_id))
+        options = collection_options(self.app.store)
+        self.collection.set(str(collection_id), options)
+        self.card_collection.set(str(collection_id), options)
+        self.filter_var.set("")
+        self.reload()
+        self._fill(None)
+
+    def _switch_collection(self) -> None:
+        if not self._ok_to_discard():
+            self.collection.set(str(self.shown))
+            return
+        self.note.configure(text="")
+        self._show_collection(int(self.collection.value))
+
+    def _ask_name(self, title: str, initial: str = "") -> str | None:
+        return simpledialog.askstring(title, "Collection name", initialvalue=initial, parent=self)
+
+    def new_collection(self) -> None:
+        if not self._ok_to_discard():
+            return
+        name = self._ask_name("New collection")
+        if name is None:
+            return
+        try:
+            collection = self.app.store.add_collection(name)
+        except ValueError as e:
+            self.note.configure(text=str(e), fg=ORANGE)
+            return
+        self._show_collection(collection.id)
+        self.note.configure(text="Collection added.", fg=GREEN)
+
+    def rename_collection(self) -> None:
+        name = self._ask_name("Rename collection", self.collection.options[str(self.shown)])
+        if name is None:
+            return
+        try:
+            self.app.store.rename_collection(self.shown, name)
+        except ValueError as e:
+            self.note.configure(text=str(e), fg=ORANGE)
+            return
+        # Only the names change, so a card being typed is left alone.
+        options = collection_options(self.app.store)
+        self.collection.set(self.collection.value, options)
+        self.card_collection.set(self.card_collection.value, options)
+        self.note.configure(text="Collection renamed.", fg=GREEN)
+
+    def delete_collection(self) -> None:
+        name = self.collection.options[str(self.shown)]
+        if not self._ok_to_discard() or not messagebox.askyesno(
+                "Delete collection", f"Delete the empty collection {name}?", parent=self):
+            return
+        try:
+            self.app.store.delete_collection(self.shown)
+        except ValueError as e:
+            self.note.configure(text=str(e), fg=ORANGE)
+            return
+        self._show_collection(self.app.store.collections()[0].id)
+        self.note.configure(text="Collection deleted.", fg=GREY)
+
+    def _values(self) -> tuple[str, str, str, bool, int]:
         return (self.question.get("1.0", "end").strip(), self.answer.get("1.0", "end").strip(),
-                self.seconds.get().strip(), self.private)
+                self.seconds.get().strip(), self.private, int(self.card_collection.value))
 
     def _set_private(self, private: bool) -> None:
         self.private = private
@@ -352,13 +464,15 @@ class EditorScreen(tk.Frame):
         self.seconds.delete(0, "end")
         self.seconds.insert(0, str(card.seconds if card else DEFAULT_SECONDS))
         self._set_private(card.private if card else True)
+        self.card_collection.set(str(card.collection_id if card else self.shown))
         self.save_btn.configure(text="Save changes" if card else "Add card")
         set_enabled(self.delete_btn, card is not None)
 
     def _unsaved(self) -> bool:
         card = self.editing
-        before = ((card.question, card.answer, str(card.seconds), card.private) if card
-                  else ("", "", str(DEFAULT_SECONDS), True))
+        before = ((card.question, card.answer, str(card.seconds), card.private,
+                   card.collection_id) if card
+                  else ("", "", str(DEFAULT_SECONDS), True, self.shown))
         return self._values() != before
 
     def _ok_to_discard(self) -> bool:
@@ -388,6 +502,7 @@ class EditorScreen(tk.Frame):
     def save(self) -> None:
         store = self.app.store
         adding = self.editing is None
+        target = int(self.card_collection.value)
         try:
             if adding:
                 store.add_card(*self._values())
@@ -399,7 +514,10 @@ class EditorScreen(tk.Frame):
         self.reload()
         self._fill(None)
         self.listbox.see("end" if adding else 0)
-        self.note.configure(text="Card added." if adding else "Saved.", fg=GREEN)
+        note = "Card added" if adding else "Saved"
+        if target != self.shown:  # it isn't in this list, so say where it went
+            note += f" {'to' if adding else 'and moved to'} {self.collection.options[str(target)]}"
+        self.note.configure(text=f"{note}.", fg=GREEN)
         self.question.focus_set()
 
     def delete(self) -> None:
@@ -469,7 +587,8 @@ class GameScreen(tk.Frame):
     """
 
     def __init__(self, app: "App", languages: tuple[str, ...], common: str, source: SourceChoice,
-                 names: tuple[str, ...] = (), include_private: bool = True):
+                 names: tuple[str, ...] = (), include_private: bool = True,
+                 collection_id: int = FIRST_COLLECTION_ID):
         super().__init__(app.root, bg=BG)
         self.app, self.languages, self.common = app, languages, common
         self.names = names  # empty in solo play
@@ -479,9 +598,10 @@ class GameScreen(tk.Frame):
         self.round = 0
         self.translations: dict[tuple[int, str, str], str] = {}  # (card, question, language)
         self.mode = "solo" if self.solo else "two"
-        ids = [c.id for c in app.store.cards(include_private)]
-        self.deck = app.store.load_game(self.mode, ids) or Deck(ids)
-        app.store.save_game(self.mode, self.deck)
+        self.collection_id = collection_id
+        ids = [c.id for c in app.store.cards(include_private, collection_id)]
+        self.deck = app.store.load_game(self.mode, collection_id, ids) or Deck(ids)
+        app.store.save_game(self.mode, collection_id, self.deck)
         self.card: Card | None = None
         self.scored = False  # whether this round's result has been counted
         self.attempt_id = 0  # this round's saved result
@@ -845,7 +965,7 @@ class GameScreen(tk.Frame):
 
     def _score_answer(self, point: bool) -> None:
         self.deck.finish_current(point)
-        self.app.store.save_game(self.mode, self.deck)
+        self.app.store.save_game(self.mode, self.collection_id, self.deck)
         self.scored = True
         self._play(applause_sound() if point else miss_sound())
         self._show_score()
@@ -861,7 +981,7 @@ class GameScreen(tk.Frame):
         self.override_btn.pack_forget()
         self.app.store.override_attempt(self.attempt_id, self.solo)
         self.deck.override_miss(self.card.id)
-        self.app.store.save_game(self.mode, self.deck)
+        self.app.store.save_game(self.mode, self.collection_id, self.deck)
         self._play(applause_sound())
         self._show_score()
         self.body.configure(state="normal")
@@ -963,8 +1083,9 @@ class App:
         self._show(lambda: EditorScreen(self))
 
     def show_game(self, languages: tuple[str, ...], common: str, source: SourceChoice,
-                  names: tuple[str, ...] = (), include_private: bool = True) -> None:
-        self.game_args = (languages, common, source, names, include_private)
+                  names: tuple[str, ...] = (), include_private: bool = True,
+                  collection_id: int = FIRST_COLLECTION_ID) -> None:
+        self.game_args = (languages, common, source, names, include_private, collection_id)
         self._show(lambda: GameScreen(self, *self.game_args))
 
     def restart_game(self) -> None:

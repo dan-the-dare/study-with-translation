@@ -143,30 +143,98 @@ class StoreTest(unittest.TestCase):
         deck = Deck(ids, random.Random(1))
         deck.finish_current(True)
         deck.finish_current(False)
-        self.store.save_game("two", deck)
+        self.store.save_game("two", 1, deck)
         self.reopen()
-        saved = self.store.load_game("two", ids)
+        saved = self.store.load_game("two", 1, ids)
         self.assertEqual((saved.queue, saved.done, saved.points, saved.misses),
                          (deck.queue, deck.done, 1, 1))
-        self.assertIsNone(self.store.load_game("solo", ids))
-        self.store.clear_game("two")
-        self.assertIsNone(self.store.load_game("two", ids))
+        self.assertIsNone(self.store.load_game("solo", 1, ids))
+        self.store.clear_game("two", 1)
+        self.assertIsNone(self.store.load_game("two", 1, ids))
 
     def test_resumed_game_follows_the_cards_now_allowed(self):
         deck = Deck([1, 2, 3], random.Random(1))
         deck.finish_current(True)
         first, second = deck.queue
-        self.store.save_game("two", deck)
-        saved = self.store.load_game("two", [*deck.done, second, 4])  # one removed, one added
+        self.store.save_game("two", 1, deck)
+        saved = self.store.load_game("two", 1, [*deck.done, second, 4])  # one removed, one added
         self.assertEqual(saved.queue, [second, 4])
-        self.assertIsNone(self.store.load_game("two", deck.done))
+        self.assertIsNone(self.store.load_game("two", 1, deck.done))
 
     def test_finished_game_is_not_resumed(self):
         deck = Deck([1])
-        self.store.save_game("solo", deck)
+        self.store.save_game("solo", 1, deck)
         deck.finish_current(True)
-        self.store.save_game("solo", deck)
-        self.assertIsNone(self.store.load_game("solo", [1, 2]))
+        self.store.save_game("solo", 1, deck)
+        self.assertIsNone(self.store.load_game("solo", 1, [1, 2]))
+
+    def test_cards_and_games_from_before_collections_go_into_general(self):
+        self.store.close()
+        self.path.unlink()
+        old = sqlite3.connect(self.path)
+        with old:
+            old.execute("CREATE TABLE cards (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                        " question TEXT NOT NULL, answer TEXT NOT NULL,"
+                        " wrong_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)")
+            old.execute("INSERT INTO cards VALUES (7, 'Q', 'A', 0, 'then')")
+            old.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            old.execute("INSERT INTO settings VALUES ('game_two', ?)",
+                        (json.dumps({"queue": [7], "done": [], "points": 2, "misses": 1}),))
+        old.close()
+        self.store = Store(self.path)
+        self.reopen()  # migrating happens only once
+        self.assertEqual([(c.id, c.name) for c in self.store.collections()], [(1, "General")])
+        self.assertEqual([c.id for c in self.store.cards(collection_id=1)], [7])
+        deck = self.store.load_game("two", 1, [7])
+        self.assertEqual((deck.queue, deck.points, deck.misses), ([7], 2, 1))
+
+    def test_each_collection_has_its_own_cards(self):
+        chapter = self.store.add_collection("Chapter 2")
+        first = self.store.add_card("Q1", "A")
+        second = self.store.add_card("Q2", "A", collection_id=chapter.id)
+        self.reopen()
+        self.assertEqual([c.id for c in self.store.cards(collection_id=1)], [first.id])
+        self.assertEqual([c.id for c in self.store.cards(collection_id=chapter.id)], [second.id])
+        self.assertEqual(len(self.store.cards()), 2)
+        self.store.update_card(second.id, "Q2", "A", 20)  # not given: it stays put
+        self.assertEqual(self.store.card(second.id).collection_id, chapter.id)
+        self.store.update_card(first.id, "Q1", "A", 20, collection_id=chapter.id)
+        self.assertEqual(self.store.cards(collection_id=1), [])
+
+    def test_collection_names_must_be_given_and_unique(self):
+        chapter = self.store.add_collection("  Été   1 ")
+        self.assertEqual(chapter.name, "Été 1")
+        for bad in ("  ", "general", "été 1"):
+            with self.assertRaises(ValueError):
+                self.store.add_collection(bad)
+        with self.assertRaises(ValueError):
+            self.store.rename_collection(chapter.id, "General")
+        self.store.rename_collection(chapter.id, "ÉTÉ 1")  # its own name in other letters
+        self.reopen()
+        self.assertEqual([c.name for c in self.store.collections()], ["General", "ÉTÉ 1"])
+
+    def test_only_an_empty_collection_can_be_deleted_and_never_the_last(self):
+        with self.assertRaises(ValueError):
+            self.store.delete_collection(1)
+        chapter = self.store.add_collection("Chapter 2")
+        card = self.store.add_card("Q", "A", collection_id=chapter.id)
+        with self.assertRaises(ValueError):
+            self.store.delete_collection(chapter.id)
+        self.store.save_game("two", chapter.id, Deck([card.id]))
+        self.store.delete_card(card.id)
+        self.store.delete_collection(chapter.id)
+        self.reopen()
+        self.assertEqual([c.id for c in self.store.collections()], [1])
+        self.assertFalse(self.store.has_game("two", chapter.id))
+
+    def test_each_collection_keeps_its_own_game(self):
+        first, second = Deck([1]), Deck([2])
+        self.store.save_game("two", 1, first)
+        self.store.save_game("two", 2, second)
+        self.assertEqual(self.store.load_game("two", 1, [1]).queue, [1])
+        self.assertEqual(self.store.load_game("two", 2, [2]).queue, [2])
+        self.store.clear_game("two", 1)
+        self.assertTrue(self.store.has_game("two", 2))
 
     def test_blank_cards_are_rejected(self):
         for question, answer in (("", "A"), ("Q", "  ")):

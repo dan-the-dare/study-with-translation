@@ -1,4 +1,4 @@
-"""Saved flash cards, answers and settings (SQLite), and the order cards are played in."""
+"""Saved flash cards, collections, answers and settings (SQLite), and the order cards are played in."""
 
 from __future__ import annotations
 
@@ -16,7 +16,14 @@ RETURN_AFTER = 3
 DEFAULT_SECONDS = 20
 MIN_SECONDS, MAX_SECONDS = 5, 300
 
+# Where cards from before collections go. Also the id that the first collection gets.
+FIRST_COLLECTION_ID, FIRST_COLLECTION_NAME = 1, "General"
+
 SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS collections (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
 CREATE TABLE IF NOT EXISTS cards (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     question    TEXT NOT NULL,
@@ -25,7 +32,8 @@ CREATE TABLE IF NOT EXISTS cards (
     created_at  TEXT NOT NULL,
     seconds     INTEGER NOT NULL DEFAULT {DEFAULT_SECONDS},
     -- A card counts as private until someone says it isn't.
-    private     INTEGER NOT NULL DEFAULT 1
+    private     INTEGER NOT NULL DEFAULT 1,
+    collection_id INTEGER NOT NULL DEFAULT {FIRST_COLLECTION_ID}
 );
 -- The question and answer are copied here so the history survives editing or deleting a card.
 CREATE TABLE IF NOT EXISTS attempts (
@@ -70,9 +78,16 @@ class Card:
     wrong_count: int = 0
     seconds: int = DEFAULT_SECONDS
     private: bool = True  # contains private info
+    collection_id: int = FIRST_COLLECTION_ID
 
     def __post_init__(self):
         self.private = bool(self.private)  # SQLite gives 0 or 1
+
+
+@dataclass
+class Collection:
+    id: int
+    name: str
 
 
 @dataclass
@@ -108,6 +123,9 @@ def now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+CARD_COLUMNS = "id, question, answer, wrong_count, seconds, private, collection_id"
+
+
 class Store:
     """Used from the UI thread only."""
 
@@ -125,30 +143,83 @@ class Store:
             with self.db:
                 self.db.execute("ALTER TABLE cards ADD COLUMN private INTEGER NOT NULL DEFAULT 1")
 
+        # Cards saved before collections all go into the first one, as do unfinished games.
+        if "collection_id" not in [row[1] for row in self.db.execute("PRAGMA table_info(cards)")]:
+            with self.db:
+                self.db.execute("ALTER TABLE cards ADD COLUMN collection_id"
+                                f" INTEGER NOT NULL DEFAULT {FIRST_COLLECTION_ID}")
+        with self.db:
+            self.db.execute("INSERT INTO collections (id, name) SELECT ?, ?"
+                            " WHERE NOT EXISTS (SELECT 1 FROM collections)",
+                            (FIRST_COLLECTION_ID, FIRST_COLLECTION_NAME))
+            for mode in ("two", "solo"):
+                self.db.execute("UPDATE OR IGNORE settings SET key = ? WHERE key = ?",
+                                (self._game_key(mode, FIRST_COLLECTION_ID), f"game_{mode}"))
+
         for table in ("attempts", "solo_attempts"):
             if "overridden" not in [row[1] for row in self.db.execute(f"PRAGMA table_info({table})")]:
                 with self.db:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN"
                                     " overridden INTEGER NOT NULL DEFAULT 0")
 
+    def collections(self) -> list[Collection]:
+        """Oldest first; there is always at least one."""
+        return [Collection(*row) for row in
+                self.db.execute("SELECT id, name FROM collections ORDER BY id")]
+
+    def add_collection(self, name: str) -> Collection:
+        name = self._clean_name(name)
+        with self.db:
+            cur = self.db.execute("INSERT INTO collections (name) VALUES (?)", (name,))
+        return Collection(cur.lastrowid, name)
+
+    def rename_collection(self, collection_id: int, name: str) -> None:
+        name = self._clean_name(name, collection_id)
+        with self.db:
+            self.db.execute("UPDATE collections SET name = ? WHERE id = ?", (name, collection_id))
+
+    def delete_collection(self, collection_id: int) -> None:
+        """Only an empty collection can go, and never the last one."""
+        if self.cards(collection_id=collection_id):
+            raise ValueError("Move or delete its cards first.")
+        if len(self.collections()) == 1:
+            raise ValueError("You need at least one collection.")
+        with self.db:
+            self.db.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+        for mode in ("two", "solo"):
+            self.clear_game(mode, collection_id)
+
+    def _clean_name(self, name: str, collection_id: int | None = None) -> str:
+        name = " ".join(name.split())
+        if not name:
+            raise ValueError("A collection needs a name.")
+        # Compared here because SQLite only ignores case for ASCII letters.
+        if any(c.name.casefold() == name.casefold() and c.id != collection_id
+               for c in self.collections()):
+            raise ValueError(f"There is already a collection called {name}.")
+        return name
+
     def add_card(self, question: str, answer: str,
-                 seconds: int | str = DEFAULT_SECONDS, private: bool = True) -> Card:
+                 seconds: int | str = DEFAULT_SECONDS, private: bool = True,
+                 collection_id: int = FIRST_COLLECTION_ID) -> Card:
         question, answer, seconds = self._clean(question, answer, seconds)
         with self.db:
             cur = self.db.execute(
-                "INSERT INTO cards (question, answer, seconds, private, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (question, answer, seconds, private, now()))
-        return Card(cur.lastrowid, question, answer, seconds=seconds, private=private)
+                "INSERT INTO cards (question, answer, seconds, private, collection_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (question, answer, seconds, private, collection_id, now()))
+        return Card(cur.lastrowid, question, answer, seconds=seconds, private=private,
+                    collection_id=collection_id)
 
     def update_card(self, card_id: int, question: str, answer: str, seconds: int | str,
-                    private: bool | None = None) -> None:
-        """Leaves the private mark as it was if `private` isn't given."""
+                    private: bool | None = None, collection_id: int | None = None) -> None:
+        """Leaves the private mark and collection as they were if they aren't given."""
         question, answer, seconds = self._clean(question, answer, seconds)
         with self.db:
             self.db.execute("UPDATE cards SET question = ?, answer = ?, seconds = ?,"
-                            " private = COALESCE(?, private) WHERE id = ?",
-                            (question, answer, seconds, private, card_id))
+                            " private = COALESCE(?, private),"
+                            " collection_id = COALESCE(?, collection_id) WHERE id = ?",
+                            (question, answer, seconds, private, collection_id, card_id))
 
     @staticmethod
     def _clean(question: str, answer: str, seconds: int | str) -> tuple[str, str, int]:
@@ -169,14 +240,16 @@ class Store:
 
     def card(self, card_id: int) -> Card | None:
         row = self.db.execute(
-            "SELECT id, question, answer, wrong_count, seconds, private FROM cards WHERE id = ?",
+            f"SELECT {CARD_COLUMNS} FROM cards WHERE id = ?",
             (card_id,)).fetchone()
         return Card(*row) if row else None
 
-    def cards(self, include_private: bool = True) -> list[Card]:
+    def cards(self, include_private: bool = True, collection_id: int | None = None) -> list[Card]:
+        """The cards of one collection, or of all of them."""
         return [Card(*row) for row in self.db.execute(
-            "SELECT id, question, answer, wrong_count, seconds, private FROM cards"
-            " WHERE ? OR NOT private ORDER BY id", (include_private,))]
+            f"SELECT {CARD_COLUMNS} FROM cards WHERE (? OR NOT private)"
+            " AND collection_id = COALESCE(?, collection_id) ORDER BY id",
+            (include_private, collection_id))]
 
     def record_attempt(self, card: Card, v: Verdict) -> int:
         """Saves both answers and, if no point was won, counts a miss against the card."""
@@ -217,20 +290,27 @@ class Store:
                                 (attempt_id,))
                 self.db.execute("UPDATE attempts SET overridden = 1 WHERE id = ?", (attempt_id,))
 
-    def save_game(self, mode: str, deck: Deck) -> None:
-        """Keeps an unfinished game, one per study mode; a finished one is forgotten."""
+    @staticmethod
+    def _game_key(mode: str, collection_id: int) -> str:
+        return f"game_{mode}_{collection_id}"
+
+    def has_game(self, mode: str, collection_id: int) -> bool:
+        return bool(self.get_setting(self._game_key(mode, collection_id)))
+
+    def save_game(self, mode: str, collection_id: int, deck: Deck) -> None:
+        """Keeps an unfinished game per study mode and collection; a finished one is forgotten."""
         if not deck.queue:
-            return self.clear_game(mode)
-        self.set_setting(f"game_{mode}", json.dumps(
+            return self.clear_game(mode, collection_id)
+        self.set_setting(self._game_key(mode, collection_id), json.dumps(
             {"queue": deck.queue, "done": deck.done, "points": deck.points,
              "misses": deck.misses}))
 
-    def load_game(self, mode: str, card_ids: list[int]) -> Deck | None:
+    def load_game(self, mode: str, collection_id: int, card_ids: list[int]) -> Deck | None:
         """The unfinished game, limited to `card_ids`, or None if there is nothing to resume.
 
         Cards that have not scored yet and are new to the game join at the end.
         """
-        saved = self.get_setting(f"game_{mode}")
+        saved = self.get_setting(self._game_key(mode, collection_id))
         if not saved:
             return None
         game = json.loads(saved)
@@ -241,9 +321,10 @@ class Store:
         deck.points, deck.misses = game["points"], game["misses"]
         return deck if deck.queue else None
 
-    def clear_game(self, mode: str) -> None:
+    def clear_game(self, mode: str, collection_id: int) -> None:
         with self.db:
-            self.db.execute("DELETE FROM settings WHERE key = ?", (f"game_{mode}",))
+            self.db.execute("DELETE FROM settings WHERE key = ?",
+                            (self._game_key(mode, collection_id),))
 
     def get_setting(self, key: str, default: str = "") -> str:
         row = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
