@@ -137,7 +137,6 @@ class SetupScreen(tk.Frame):
             self.pickers[key] = Picker(form, languages, saved if saved in LANG_NAMES else default)
             self.language_rows[key] = self._row(form, row, text, self.pickers[key].widget)
             row += 1
-        self._update_mode()
 
         self.sources = {c.label: c for c in app.microphones}
         saved = store.get_setting("microphone")
@@ -155,13 +154,17 @@ class SetupScreen(tk.Frame):
 
         self.count = label(self, "", fg=GREY)
         self.count.pack(anchor="w", pady=(16, 8))
+        self.saved = label(self, "", fg=GREEN)
+        self.saved.pack(anchor="w", pady=(0, 8))
         buttons = tk.Frame(self, bg=BG)
         buttons.pack(anchor="w")
         self.start_btn = button(buttons, "Start studying", self.start, primary=True)
         self.start_btn.pack(side="left")
+        self.reset_btn = button(buttons, "New game state", self.reset_game)
+        self.reset_btn.pack(side="left", padx=(8, 0))
         button(buttons, "Edit cards", app.show_editor).pack(side="left", padx=8)
         music_button(buttons, app).pack(side="left")
-        self.refresh()
+        self._update_mode()
 
     @staticmethod
     def _row(form, row: int, text: str, widget: tk.Widget) -> tuple[tk.Label, tk.Widget]:
@@ -181,6 +184,7 @@ class SetupScreen(tk.Frame):
         for widgets in self.name_rows:
             for widget in widgets:
                 widget.grid_remove() if solo else widget.grid()
+        self.refresh()  # each mode has its own saved game
 
     def refresh(self) -> None:
         cards = self.app.store.cards()
@@ -192,6 +196,23 @@ class SetupScreen(tk.Frame):
             text += ". Untick them in Edit cards, or study all cards."
         self.count.configure(text=text)
         set_enabled(self.start_btn, usable > 0)
+
+        include_private = self.card_set.value == "all"
+        deck = self.app.store.load_game(
+            self.mode.value, [c.id for c in cards if include_private or not c.private])
+        self.start_btn.configure(text="Resume game" if deck else "Start studying")
+        set_enabled(self.reset_btn, bool(self.app.store.get_setting(f"game_{self.mode.value}")))
+        left = len(deck.queue) if deck else 0
+        self.saved.configure(
+            text=f"Game in progress: {deck.points} point{'' if deck.points == 1 else 's'}, "
+                 f"{deck.misses} miss{'' if deck.misses == 1 else 'es'}, "
+                 f"{left} card{'' if left == 1 else 's'} left." if deck else "")
+
+    def reset_game(self) -> None:
+        if messagebox.askyesno("New game state",
+                               "Forget the game in progress and start over?", parent=self):
+            self.app.store.clear_game(self.mode.value)
+            self.refresh()
 
     def start(self) -> None:
         store = self.app.store
@@ -457,7 +478,10 @@ class GameScreen(tk.Frame):
         self.closed = False
         self.round = 0
         self.translations: dict[tuple[int, str, str], str] = {}  # (card, question, language)
-        self.deck = Deck([c.id for c in app.store.cards(include_private)])
+        self.mode = "solo" if self.solo else "two"
+        ids = [c.id for c in app.store.cards(include_private)]
+        self.deck = app.store.load_game(self.mode, ids) or Deck(ids)
+        app.store.save_game(self.mode, self.deck)
         self.card: Card | None = None
         self.scored = False  # whether this round's result has been counted
         self.fix: CardFix | None = None  # open while the card is being corrected
@@ -475,7 +499,7 @@ class GameScreen(tk.Frame):
         header.pack(fill="x")
         self.score = label(header, "", 18, bold=True)
         self.score.pack(side="left")
-        button(header, "End game", app.show_setup).pack(side="right")
+        button(header, "Pause game", app.show_setup).pack(side="right")
         music_button(header, app).pack(side="right", padx=8)
 
         footer = tk.Frame(self, bg=BG)
@@ -817,6 +841,7 @@ class GameScreen(tk.Frame):
 
     def _score_answer(self, point: bool) -> None:
         self.deck.finish_current(point)
+        self.app.store.save_game(self.mode, self.deck)
         self.scored = True
         sound = point_sound() if point else miss_sound()
         threading.Thread(target=self.app.mixer.play, args=(sound, self._new_sound()),

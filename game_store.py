@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import sqlite3
 from dataclasses import dataclass
@@ -193,6 +194,34 @@ class Store:
                 (card.id, now(), card.question, card.answer, answer.language,
                  answer.said, answer.correct))
 
+    def save_game(self, mode: str, deck: Deck) -> None:
+        """Keeps an unfinished game, one per study mode; a finished one is forgotten."""
+        if not deck.queue:
+            return self.clear_game(mode)
+        self.set_setting(f"game_{mode}", json.dumps(
+            {"queue": deck.queue, "done": deck.done, "points": deck.points,
+             "misses": deck.misses}))
+
+    def load_game(self, mode: str, card_ids: list[int]) -> Deck | None:
+        """The unfinished game, limited to `card_ids`, or None if there is nothing to resume.
+
+        Cards that have not scored yet and are new to the game join at the end.
+        """
+        saved = self.get_setting(f"game_{mode}")
+        if not saved:
+            return None
+        game = json.loads(saved)
+        queue = [i for i in game["queue"] if i in card_ids]
+        new = Deck([i for i in card_ids if i not in queue and i not in game["done"]])
+        deck = Deck([])
+        deck.queue, deck.done = queue + new.queue, game["done"]
+        deck.points, deck.misses = game["points"], game["misses"]
+        return deck if deck.queue else None
+
+    def clear_game(self, mode: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM settings WHERE key = ?", (f"game_{mode}",))
+
     def get_setting(self, key: str, default: str = "") -> str:
         row = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         return row[0] if row else default
@@ -213,6 +242,7 @@ class Deck:
     def __init__(self, card_ids: list[int], rng: random.Random | None = None):
         self.queue = list(card_ids)
         (rng or random).shuffle(self.queue)
+        self.done: list[int] = []  # cards that have won their point
         self.points = 0
         self.misses = 0
 
@@ -223,6 +253,7 @@ class Deck:
         card_id = self.queue.pop(0)
         if point:
             self.points += 1
+            self.done.append(card_id)
         else:
             self.misses += 1
             self.queue.insert(min(RETURN_AFTER, len(self.queue)), card_id)

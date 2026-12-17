@@ -121,6 +121,36 @@ class StoreTest(unittest.TestCase):
         self.store.update_card(public.id, "Q2", "A", 20, True)
         self.assertEqual(self.store.cards(include_private=False), [])
 
+    def test_unfinished_game_survives_reopening(self):
+        ids = [self.store.add_card(f"Q{i}", "A").id for i in range(5)]
+        deck = Deck(ids, random.Random(1))
+        deck.finish_current(True)
+        deck.finish_current(False)
+        self.store.save_game("two", deck)
+        self.reopen()
+        saved = self.store.load_game("two", ids)
+        self.assertEqual((saved.queue, saved.done, saved.points, saved.misses),
+                         (deck.queue, deck.done, 1, 1))
+        self.assertIsNone(self.store.load_game("solo", ids))
+        self.store.clear_game("two")
+        self.assertIsNone(self.store.load_game("two", ids))
+
+    def test_resumed_game_follows_the_cards_now_allowed(self):
+        deck = Deck([1, 2, 3], random.Random(1))
+        deck.finish_current(True)
+        first, second = deck.queue
+        self.store.save_game("two", deck)
+        saved = self.store.load_game("two", [*deck.done, second, 4])  # one removed, one added
+        self.assertEqual(saved.queue, [second, 4])
+        self.assertIsNone(self.store.load_game("two", deck.done))
+
+    def test_finished_game_is_not_resumed(self):
+        deck = Deck([1])
+        self.store.save_game("solo", deck)
+        deck.finish_current(True)
+        self.store.save_game("solo", deck)
+        self.assertIsNone(self.store.load_game("solo", [1, 2]))
+
     def test_blank_cards_are_rejected(self):
         for question, answer in (("", "A"), ("Q", "  ")):
             with self.assertRaises(ValueError):

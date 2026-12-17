@@ -18,6 +18,8 @@ Set `OPENAI_API_KEY` in the environment or in a `.env` file in this folder.
 3. The game shuffles the cards and reads each question aloud in the chosen language or languages. Answer aloud before the timer ends. A chime signals the start of each turn; with two players, the player's name is said first. **Done** ends a turn early, and **🔊 Replay** reads the question again.
 4. In solo mode, you earn a point when your answer matches the card in meaning. In two-player mode, both answers must match the card and agree with each other. Missed cards return later, and the game ends when every card has earned a point.
 
+An unfinished game is saved as you play. If the app closes, or you choose **Pause game**, open it again and select **Resume game** to keep the score and the remaining cards; the card you were on starts over from the first turn. One-player and two-player games are saved separately. Cards added in the meantime join the game. To start over, choose **New game state**.
+
 Spotted a mistake? **✎ Edit card** changes the current question or answer without ending the game (it is unavailable while an answer is being recorded or checked). A new question is read again and the turns start over; a new answer is used when the answers are checked. A result already counted stays as it was.
 
 People's names may be said as written or translated: Yaneth and Janet are the same name, so either is correct, and two players who each use a different one agree.
