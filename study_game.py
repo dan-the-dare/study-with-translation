@@ -31,7 +31,8 @@ from tkinter import messagebox
 from game_ai import GameAI
 from game_store import DEFAULT_SECONDS, Card, Deck, SoloVerdict, Store, Verdict
 from game_audio import LANG_NAMES, SAMPLE_RATE, AudioSource, SourceChoice, list_microphones
-from sound import Mixer, miss_sound, music_loop, point_sound, turn_alert
+from music import playlist
+from sound import Mixer, miss_sound, point_sound, turn_alert
 
 BG, PANEL = "#111111", "#1c1c1c"
 FG, GREY = "#ffffff", "#a8a8a8"
@@ -849,7 +850,7 @@ def main() -> int:
     root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}+30")
     root.minsize(640, 560)
     store = Store(Path(args.db))
-    mixer = Mixer(music_loop(), music_on=store.get_setting("music", "on") == "on")
+    mixer = Mixer(playlist(), music_on=store.get_setting("music", "on") == "on")
     mixer.start()
     app = App(root, store, GameAI(), microphones, mixer)
     root.protocol("WM_DELETE_WINDOW", app.quit)

@@ -18,6 +18,8 @@ Set `OPENAI_API_KEY` in the environment or in a `.env` file in this folder.
 3. The game shuffles the cards and reads each question aloud in the chosen language or languages. Answer aloud before the timer ends. A chime signals the start of each turn; with two players, the player's name is said first. **Done** ends a turn early, and **🔊 Replay** reads the question again.
 4. In solo mode, you earn a point when your answer matches the card in meaning. In two-player mode, both answers must match the card and agree with each other. Missed cards return later, and the game ends when every card has earned a point.
 
+Relaxed background music plays while you study, changing to another of its ten songs about every two minutes. **♫ Music** turns it off.
+
 Cards, attempts, scores and setup choices are saved in `data/study.db`. Solo attempts have their own history. Use `--db PATH` to use a different database.
 
 A turn with no recorded microphone audio can be redone. If an answer cannot be checked, use **Retry**. The game displays the transcripts used for judging; the AI can make mistakes, especially when speech is misheard.

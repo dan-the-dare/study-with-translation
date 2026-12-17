@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from game_ai import GameAI  # noqa: E402
 from game_store import Card, Deck, PlayerAnswer, SoloVerdict, Store, Verdict  # noqa: E402
-from sound import (RATE, Mixer, miss_sound, music_loop, point_sound,  # noqa: E402
+from music import SONGS, parse_melody, playlist  # noqa: E402
+from sound import (RATE, SONG_SECONDS, Mixer, miss_sound, point_sound,  # noqa: E402
                    turn_alert, turn_sound)
 
 
@@ -177,13 +178,32 @@ class SoundTest(unittest.TestCase):
         np.testing.assert_array_equal(turn_alert(), chime)
 
     def test_music_and_effects_are_audible_and_do_not_clip(self):
-        for make in (music_loop, turn_sound, point_sound, miss_sound):
-            peak = np.abs(make()).max()
-            self.assertTrue(0.1 < peak < 1.0, f"{make.__name__} peaks at {peak}")
+        sounds = [turn_sound(), point_sound(), miss_sound(), *playlist()]
+        for i, sound in enumerate(sounds):
+            peak = np.abs(sound).max()
+            self.assertTrue(0.1 < peak < 1.0, f"sound {i} peaks at {peak}")
+
+    def test_there_are_ten_songs_with_whole_bars(self):
+        self.assertEqual(len({song.name for song in SONGS}), 10)
+        for song in SONGS:
+            bars = parse_melody(song.melody)
+            self.assertEqual(len(bars), len(song.chords.split()), song.name)
+            for bar in bars:
+                self.assertEqual(sum(beats for _, beats in bar), 4, song.name)
+
+    def test_every_song_gets_a_turn_and_none_plays_twice_running(self):
+        mixer = Mixer([np.zeros(SONG_SECONDS * RATE, dtype=np.float32) for _ in range(3)])
+        played = [mixer.song]
+        for _ in range(29):
+            mixer.render(SONG_SECONDS * RATE)
+            played.append(mixer.song)
+        self.assertEqual(set(played[:3]), {0, 1, 2})
+        self.assertTrue(all(a != b for a, b in zip(played, played[1:])))
 
     def test_held_or_switched_off_music_is_silent(self):
         for setting in ("held", "off"):
-            mixer = Mixer(music_loop())
+            mixer = Mixer(playlist())
+            mixer.render(RATE)  # past the song's quiet start
             self.assertTrue(np.any(mixer.render(RATE)))
             if setting == "held":
                 mixer.held = True
@@ -193,7 +213,7 @@ class SoundTest(unittest.TestCase):
             self.assertFalse(np.any(mixer.render(RATE)))
 
     def test_play_returns_when_the_sound_has_been_rendered(self):
-        mixer = Mixer(music_loop(), music_on=False)
+        mixer = Mixer(playlist(), music_on=False)
         mixer.stream = object()  # stands in for an open speaker
         player = threading.Thread(target=mixer.play, args=(turn_sound(), threading.Event()))
         player.start()

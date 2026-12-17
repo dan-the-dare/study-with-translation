@@ -1,12 +1,14 @@
 """The game's audio out: background music, sound effects and the reading voice.
 
-The music and effects are written here as MIDI note numbers and rendered with a
-small synthesizer, so there are no sound files or instruments to install.
+The effects here and the songs in music.py are written as MIDI note numbers and
+rendered with a small synthesizer, so there are no sound files or instruments to
+install.
 Everything goes through one Mixer, so music can play under the other sounds.
 """
 
 from __future__ import annotations
 
+import random
 import sys
 import threading
 
@@ -17,6 +19,8 @@ import sounddevice as sd
 RATE = 24_000  # the rate of the speech API's raw PCM output
 MUSIC_UNDER_SOUND = 0.3  # music volume while a voice or effect plays
 FADE_SECONDS = 0.08
+SONG_SECONDS = 120  # roughly how long a song plays before the next one
+SONG_FADE_SECONDS = 3.0
 
 # --------------------------------------------------------------------------- #
 # Synthesizer
@@ -52,34 +56,6 @@ def sequence(length: float, notes, loop: bool = False) -> np.ndarray:
         else:
             out[i:i + len(samples)] += samples[:len(out) - i]
     return out
-
-
-def music_loop() -> np.ndarray:
-    """An original, gentle eight-bar tune that repeats without a seam."""
-    beat = 60 / 92
-    # One chord per bar (C, Am, F, G, C, Am, Dm, G): the bass note, then the notes plucked over it.
-    chords = [(36, (60, 64, 67)), (45, (57, 60, 64)), (41, (57, 60, 65)), (43, (55, 59, 62)),
-              (36, (60, 64, 67)), (45, (57, 60, 64)), (38, (57, 62, 65)), (43, (55, 59, 62))]
-    # The melody as (note, beats) for each bar; None is a rest.
-    melody = [((76, 1.5), (79, .5), (76, 2)), ((72, 1), (76, 1), (69, 2)),
-              ((77, 1.5), (76, .5), (72, 2)), ((74, 1), (71, 1), (67, 1), (None, 1)),
-              ((76, 1), (79, 1), (84, 2)), ((81, 1.5), (79, .5), (76, 2)),
-              ((74, 1), (77, 1), (81, 1), (77, 1)), ((79, 2), (74, 1), (None, 1))]
-    notes = []
-    for bar, ((bass, pluck), tune) in enumerate(zip(chords, melody)):
-        start = bar * 4 * beat
-        for half in (0, 2):
-            notes.append((start + half * beat, tone(bass, 1.9 * beat, 0.09, decay=1.0)))
-        for eighth, i in enumerate((0, 1, 2, 1, 0, 1, 2, 1)):
-            notes.append((start + eighth * beat / 2,
-                          tone(pluck[i], beat, 0.045, harmonics=(1.0, 0.5, 0.2), decay=0.25)))
-        at = start
-        for note, beats in tune:
-            if note is not None:
-                notes.append((at, tone(note, beats * beat, 0.055, harmonics=(1.0, 0.15),
-                                       attack=0.03, release=0.2, vibrato=0.08)))
-            at += beats * beat
-    return sequence(len(chords) * 4 * beat, notes, loop=True)
 
 
 def turn_sound() -> np.ndarray:
@@ -133,17 +109,46 @@ class Voice:
 
 
 class Mixer:
-    """Plays looping music with voices and effects over it, on the default speaker."""
+    """Plays a shuffled list of looping songs, with voices and effects over them."""
 
-    def __init__(self, music: np.ndarray, music_on: bool = True):
-        self.music, self.music_on = music, music_on
+    def __init__(self, songs: list[np.ndarray], music_on: bool = True):
+        self.songs, self.music_on = songs, music_on
+        self.queue: list[int] = []  # the songs still to come in this shuffle
+        self.song = -1
         self.held = False  # True while music must be silent, so the mic can't record it
-        self.music_pos = 0
+        self._next_song()
         self.gain = 0.0
         self.voices: list[Voice] = []
         self.lock = threading.Lock()
         self.stream: sd.OutputStream | None = None
         self.closed = threading.Event()
+
+    def _next_song(self) -> None:
+        """Every song gets a turn before any repeats, and none plays twice running."""
+        if not self.queue:
+            self.queue = random.sample(range(len(self.songs)), len(self.songs))
+            if len(self.queue) > 1 and self.queue[0] == self.song:
+                self.queue.append(self.queue.pop(0))
+        self.song = self.queue.pop(0)
+        self.music = self.songs[self.song]
+        self.music_pos = 0
+        # Whole times through, so a song always ends at the end of its tune.
+        self.song_length = max(1, round(SONG_SECONDS * RATE / len(self.music))) * len(self.music)
+
+    def _music(self, frames: int) -> np.ndarray:
+        """The next `frames` samples of music, fading each song in and out."""
+        out = np.empty(frames, dtype=np.float32)
+        done = 0
+        while done < frames:
+            n = min(frames - done, self.song_length - self.music_pos)
+            pos = self.music_pos + np.arange(n)
+            fade = np.minimum(pos, self.song_length - pos) / (SONG_FADE_SECONDS * RATE)
+            out[done:done + n] = self.music[pos % len(self.music)] * np.minimum(1.0, fade)
+            done += n
+            self.music_pos += n
+            if self.music_pos >= self.song_length:
+                self._next_song()
+        return out
 
     def render(self, frames: int) -> np.ndarray:
         """The next `frames` samples of output."""
@@ -154,10 +159,8 @@ class Mixer:
                 target = MUSIC_UNDER_SOUND if self.voices else 1.0
             step = frames / (FADE_SECONDS * RATE)
             gain = self.gain + max(-step, min(step, target - self.gain))
-            index = (self.music_pos + np.arange(frames)) % len(self.music)
-            out = self.music[index] * np.linspace(self.gain, gain, frames, dtype=np.float32)
+            out = self._music(frames) * np.linspace(self.gain, gain, frames, dtype=np.float32)
             self.gain = gain
-            self.music_pos = (self.music_pos + frames) % len(self.music)
             for voice in list(self.voices):
                 part = voice.audio[voice.pos:voice.pos + frames]
                 out[:len(part)] += part
