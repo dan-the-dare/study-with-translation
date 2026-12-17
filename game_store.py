@@ -22,7 +22,9 @@ CREATE TABLE IF NOT EXISTS cards (
     answer      TEXT NOT NULL,
     wrong_count INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
-    seconds     INTEGER NOT NULL DEFAULT {DEFAULT_SECONDS}
+    seconds     INTEGER NOT NULL DEFAULT {DEFAULT_SECONDS},
+    -- A card counts as private until someone says it isn't.
+    private     INTEGER NOT NULL DEFAULT 1
 );
 -- The question and answer are copied here so the history survives editing or deleting a card.
 CREATE TABLE IF NOT EXISTS attempts (
@@ -63,6 +65,10 @@ class Card:
     answer: str
     wrong_count: int = 0
     seconds: int = DEFAULT_SECONDS
+    private: bool = True  # contains private info
+
+    def __post_init__(self):
+        self.private = bool(self.private)  # SQLite gives 0 or 1
 
 
 @dataclass
@@ -110,21 +116,29 @@ class Store:
             with self.db:
                 self.db.execute("ALTER TABLE cards ADD COLUMN"
                                 f" seconds INTEGER NOT NULL DEFAULT {DEFAULT_SECONDS}")
+        # Likewise the private mark. Nobody has checked those cards, so they start private.
+        if "private" not in [row[1] for row in self.db.execute("PRAGMA table_info(cards)")]:
+            with self.db:
+                self.db.execute("ALTER TABLE cards ADD COLUMN private INTEGER NOT NULL DEFAULT 1")
 
     def add_card(self, question: str, answer: str,
-                 seconds: int | str = DEFAULT_SECONDS) -> Card:
+                 seconds: int | str = DEFAULT_SECONDS, private: bool = True) -> Card:
         question, answer, seconds = self._clean(question, answer, seconds)
         with self.db:
             cur = self.db.execute(
-                "INSERT INTO cards (question, answer, seconds, created_at) VALUES (?, ?, ?, ?)",
-                (question, answer, seconds, now()))
-        return Card(cur.lastrowid, question, answer, seconds=seconds)
+                "INSERT INTO cards (question, answer, seconds, private, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (question, answer, seconds, private, now()))
+        return Card(cur.lastrowid, question, answer, seconds=seconds, private=private)
 
-    def update_card(self, card_id: int, question: str, answer: str, seconds: int | str) -> None:
+    def update_card(self, card_id: int, question: str, answer: str, seconds: int | str,
+                    private: bool | None = None) -> None:
+        """Leaves the private mark as it was if `private` isn't given."""
         question, answer, seconds = self._clean(question, answer, seconds)
         with self.db:
-            self.db.execute("UPDATE cards SET question = ?, answer = ?, seconds = ? WHERE id = ?",
-                            (question, answer, seconds, card_id))
+            self.db.execute("UPDATE cards SET question = ?, answer = ?, seconds = ?,"
+                            " private = COALESCE(?, private) WHERE id = ?",
+                            (question, answer, seconds, private, card_id))
 
     @staticmethod
     def _clean(question: str, answer: str, seconds: int | str) -> tuple[str, str, int]:
@@ -145,12 +159,14 @@ class Store:
 
     def card(self, card_id: int) -> Card | None:
         row = self.db.execute(
-            "SELECT id, question, answer, wrong_count, seconds FROM cards WHERE id = ?", (card_id,)).fetchone()
+            "SELECT id, question, answer, wrong_count, seconds, private FROM cards WHERE id = ?",
+            (card_id,)).fetchone()
         return Card(*row) if row else None
 
-    def cards(self) -> list[Card]:
+    def cards(self, include_private: bool = True) -> list[Card]:
         return [Card(*row) for row in self.db.execute(
-            "SELECT id, question, answer, wrong_count, seconds FROM cards ORDER BY id")]
+            "SELECT id, question, answer, wrong_count, seconds, private FROM cards"
+            " WHERE ? OR NOT private ORDER BY id", (include_private,))]
 
     def record_attempt(self, card: Card, v: Verdict) -> None:
         """Saves both answers and, if no point was won, counts a miss against the card."""

@@ -145,6 +145,14 @@ class SetupScreen(tk.Frame):
         self.mic = Picker(form, names, saved if saved in names else next(iter(names)))
         self._row(form, row, "Microphone", self.mic.widget)
 
+        row += 1
+        card_sets = {"all": "All cards", "public": "Only cards without private info"}
+        saved = store.get_setting("cards", "all")
+        # Anything unrecognised falls back to the set that shows less.
+        self.card_set = Picker(form, card_sets, saved if saved in card_sets else "public",
+                               self.refresh)
+        self._row(form, row, "Cards to study", self.card_set.widget)
+
         self.count = label(self, "", fg=GREY)
         self.count.pack(anchor="w", pady=(16, 8))
         buttons = tk.Frame(self, bg=BG)
@@ -175,19 +183,27 @@ class SetupScreen(tk.Frame):
                 widget.grid_remove() if solo else widget.grid()
 
     def refresh(self) -> None:
-        n = len(self.app.store.cards())
-        self.count.configure(text=f"{n} card{'' if n == 1 else 's'} saved"
-                             + ("" if n else ". Add some with Edit cards."))
-        set_enabled(self.start_btn, n > 0)
+        cards = self.app.store.cards()
+        total, public = len(cards), sum(not c.private for c in cards)
+        text = (f"{total} card{'' if total == 1 else 's'} saved, {public} without private info"
+                if total else "0 cards saved. Add some with Edit cards.")
+        usable = total if self.card_set.value == "all" else public
+        if total and not usable:
+            text += ". Untick them in Edit cards, or study all cards."
+        self.count.configure(text=text)
+        set_enabled(self.start_btn, usable > 0)
 
     def start(self) -> None:
         store = self.app.store
         store.set_setting("mode", self.mode.value)
         store.set_setting("microphone", self.mic.value)
+        store.set_setting("cards", self.card_set.value)
+        include_private = self.card_set.value == "all"
         if self.mode.value == "solo":
             language = self.pickers["solo_language"].value
             store.set_setting("solo_language", language)
-            self.app.show_game((language,), language, self.sources[self.mic.value])
+            self.app.show_game((language,), language, self.sources[self.mic.value],
+                               include_private=include_private)
         else:
             for key in ("p1", "p2", "common"):
                 store.set_setting(key, self.pickers[key].value)
@@ -198,7 +214,7 @@ class SetupScreen(tk.Frame):
                 names.append(name or f"Player {key[1]}")
             self.app.show_game((self.pickers["p1"].value, self.pickers["p2"].value),
                                self.pickers["common"].value, self.sources[self.mic.value],
-                               tuple(names))
+                               tuple(names), include_private)
 
 
 class EditorScreen(tk.Frame):
@@ -235,6 +251,9 @@ class EditorScreen(tk.Frame):
             highlightthickness=1, highlightbackground=BTN_BG, highlightcolor=GREEN,
             font=("Helvetica", -15), justify="center")
         self.seconds.pack(side="left", padx=8, ipady=3)
+        self.private = True
+        self.private_btn = button(timer, "", self._toggle_private)
+        self.private_btn.pack(side="left", padx=8)
 
         self.answer = self._field("Answer")
         self.question = self._field("Question")
@@ -288,11 +307,19 @@ class EditorScreen(tk.Frame):
         for c in self.visible_cards:
             missed = f"   (missed {c.wrong_count}×)" if c.wrong_count else ""
             timer = f"   [{c.seconds}s]" if c.seconds != DEFAULT_SECONDS else ""
-            self.listbox.insert("end", " ".join(c.question.split()) + timer + missed)
+            lock = "🔒 " if c.private else ""
+            self.listbox.insert("end", lock + " ".join(c.question.split()) + timer + missed)
 
-    def _values(self) -> tuple[str, str, str]:
+    def _values(self) -> tuple[str, str, str, bool]:
         return (self.question.get("1.0", "end").strip(), self.answer.get("1.0", "end").strip(),
-                self.seconds.get().strip())
+                self.seconds.get().strip(), self.private)
+
+    def _set_private(self, private: bool) -> None:
+        self.private = private
+        self.private_btn.configure(text=f"{'☑' if private else '☐'} Contains private info")
+
+    def _toggle_private(self) -> None:
+        self._set_private(not self.private)
 
     def _fill(self, card: Card | None) -> None:
         self.editing = card
@@ -303,13 +330,14 @@ class EditorScreen(tk.Frame):
             field.edit_reset()
         self.seconds.delete(0, "end")
         self.seconds.insert(0, str(card.seconds if card else DEFAULT_SECONDS))
+        self._set_private(card.private if card else True)
         self.save_btn.configure(text="Save changes" if card else "Add card")
         set_enabled(self.delete_btn, card is not None)
 
     def _unsaved(self) -> bool:
         card = self.editing
-        before = ((card.question, card.answer, str(card.seconds)) if card
-                  else ("", "", str(DEFAULT_SECONDS)))
+        before = ((card.question, card.answer, str(card.seconds), card.private) if card
+                  else ("", "", str(DEFAULT_SECONDS), True))
         return self._values() != before
 
     def _ok_to_discard(self) -> bool:
@@ -373,7 +401,7 @@ class GameScreen(tk.Frame):
     """
 
     def __init__(self, app: "App", languages: tuple[str, ...], common: str, source: SourceChoice,
-                 names: tuple[str, ...] = ()):
+                 names: tuple[str, ...] = (), include_private: bool = True):
         super().__init__(app.root, bg=BG)
         self.app, self.languages, self.common = app, languages, common
         self.names = names  # empty in solo play
@@ -382,7 +410,7 @@ class GameScreen(tk.Frame):
         self.closed = False
         self.round = 0
         self.translations: dict[tuple[int, str, str], str] = {}  # (card, question, language)
-        self.deck = Deck([c.id for c in app.store.cards()])
+        self.deck = Deck([c.id for c in app.store.cards(include_private)])
         self.card: Card | None = None
 
         self.record_lock = threading.Lock()
@@ -808,8 +836,8 @@ class App:
         self._show(lambda: EditorScreen(self))
 
     def show_game(self, languages: tuple[str, ...], common: str, source: SourceChoice,
-                  names: tuple[str, ...] = ()) -> None:
-        self.game_args = (languages, common, source, names)
+                  names: tuple[str, ...] = (), include_private: bool = True) -> None:
+        self.game_args = (languages, common, source, names, include_private)
         self._show(lambda: GameScreen(self, *self.game_args))
 
     def restart_game(self) -> None:

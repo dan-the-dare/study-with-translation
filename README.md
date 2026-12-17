@@ -13,8 +13,8 @@ pipenv run start
 
 Set `OPENAI_API_KEY` in the environment or in a `.env` file in this folder.
 
-1. Choose **Edit cards** and enter questions and answers in any language. Each card can have its own answer timer.
-2. Choose **One player** and a study language to practice solo. For **Two players**, enter both players' names (blank means Player 1 and Player 2) and choose their languages and the language used to compare their answers. Choose the microphone and select **Start studying**.
+1. Choose **Edit cards** and enter questions and answers in any language. Each card can have its own answer timer, and is marked **Contains private info** unless you untick that. Private cards show 🔒 in the list.
+2. Choose **One player** and a study language to practice solo. For **Two players**, enter both players' names (blank means Player 1 and Player 2) and choose their languages and the language used to compare their answers. Under **Cards to study**, pick all cards or only the cards without private info. Choose the microphone and select **Start studying**.
 3. The game shuffles the cards and reads each question aloud in the chosen language or languages. Answer aloud before the timer ends. A chime signals the start of each turn; with two players, the player's name is said first. **Done** ends a turn early, and **🔊 Replay** reads the question again.
 4. In solo mode, you earn a point when your answer matches the card in meaning. In two-player mode, both answers must match the card and agree with each other. Missed cards return later, and the game ends when every card has earned a point.
 

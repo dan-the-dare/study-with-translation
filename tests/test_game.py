@@ -106,8 +106,20 @@ class StoreTest(unittest.TestCase):
         self.store = Store(self.path)
         card = self.store.card(7)
         self.assertEqual((card.question, card.wrong_count, card.seconds), ("Q", 3, 20))
+        self.assertTrue(card.private)
         self.reopen()  # adding the column only happens once
         self.assertEqual(len(self.store.cards()), 1)
+
+    def test_private_cards_can_be_left_out(self):
+        private = self.store.add_card("Q1", "A")
+        public = self.store.add_card("Q2", "A", private=False)
+        self.reopen()
+        self.assertEqual([c.id for c in self.store.cards()], [private.id, public.id])
+        self.assertEqual([c.id for c in self.store.cards(include_private=False)], [public.id])
+        self.store.update_card(public.id, "Q2", "A", 20)  # not given: the mark stays
+        self.assertFalse(self.store.card(public.id).private)
+        self.store.update_card(public.id, "Q2", "A", 20, True)
+        self.assertEqual(self.store.cards(include_private=False), [])
 
     def test_blank_cards_are_rejected(self):
         for question, answer in (("", "A"), ("Q", "  ")):
