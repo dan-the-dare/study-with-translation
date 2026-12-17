@@ -1,6 +1,6 @@
 # Study Together
 
-A two-player flash card game for people who speak different languages. The game reads each question aloud in both players' languages, records each player's spoken answer, translates the answers into a shared language, and checks them against the card.
+A flash card game for one or two players. Practice aloud in one language or study with someone who speaks a different language.
 
 ## Run
 
@@ -14,11 +14,11 @@ pipenv run start
 Set `OPENAI_API_KEY` in the environment or in a `.env` file in this folder.
 
 1. Choose **Edit cards** and enter questions and answers in any language. Each card can have its own answer timer.
-2. Choose each player's language, the language used to compare answers, and the microphone. Select **Start studying**.
-3. The game shuffles the cards. Each player answers aloud in turn before the timer ends. **Done** ends a turn early, and **🔊 Replay** reads the question again.
-4. A point is awarded only when both answers match the card's answer in meaning and agree with each other. Missed cards return later; the game ends when every card has earned a point.
+2. Choose **One player** and a study language to practice solo. For **Two players**, enter both players' names (blank means Player 1 and Player 2) and choose their languages and the language used to compare their answers. Choose the microphone and select **Start studying**.
+3. The game shuffles the cards and reads each question aloud in the chosen language or languages. Answer aloud before the timer ends. A chime signals the start of each turn; with two players, the player's name is said first. **Done** ends a turn early, and **🔊 Replay** reads the question again.
+4. In solo mode, you earn a point when your answer matches the card in meaning. In two-player mode, both answers must match the card and agree with each other. Missed cards return later, and the game ends when every card has earned a point.
 
-Cards, attempts, scores and setup choices are saved in `data/study.db`. Use `--db PATH` to use a different database.
+Cards, attempts, scores and setup choices are saved in `data/study.db`. Solo attempts have their own history. Use `--db PATH` to use a different database.
 
 A turn with no recorded microphone audio can be redone. If an answer cannot be checked, use **Retry**. The game displays the transcripts used for judging; the AI can make mistakes, especially when speech is misheard.
 

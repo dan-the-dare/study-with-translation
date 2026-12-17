@@ -18,17 +18,6 @@ RATE = 24_000  # the rate of the speech API's raw PCM output
 MUSIC_UNDER_SOUND = 0.3  # music volume while a voice or effect plays
 FADE_SECONDS = 0.08
 
-# "It's your turn", for every language the game offers.
-TURN_PHRASES = {
-    "ar": "حان دورك", "zh": "轮到你了", "nl": "Jij bent aan de beurt", "en": "It's your turn",
-    "fr": "C'est ton tour", "de": "Du bist dran", "el": "Είναι η σειρά σου", "he": "התור שלך",
-    "hi": "अब आपकी बारी है", "id": "Sekarang giliranmu", "it": "Tocca a te",
-    "ja": "あなたの番です", "ko": "네 차례야", "pl": "Twoja kolej", "pt": "É a sua vez",
-    "ru": "Твоя очередь", "es": "Es tu turno", "sv": "Det är din tur", "tl": "Ikaw naman",
-    "th": "ถึงตาคุณแล้ว", "tr": "Sıra sende", "uk": "Твоя черга", "vi": "Đến lượt bạn",
-}
-
-
 # --------------------------------------------------------------------------- #
 # Synthesizer
 # --------------------------------------------------------------------------- #
@@ -98,6 +87,22 @@ def turn_sound() -> np.ndarray:
     bell = dict(harmonics=(1.0, 0.0, 0.4, 0.0, 0.15), decay=0.2, release=0.1)
     return sequence(0.65, [(0.0, tone(79, 0.45, 0.45, **bell)),
                            (0.14, tone(86, 0.5, 0.45, **bell))])
+
+
+def trim_silence(audio: np.ndarray) -> np.ndarray:
+    """Cuts the dead air off both ends of a voice, keeping a few milliseconds of margin."""
+    loud = np.flatnonzero(np.abs(audio) > 0.01)
+    if not len(loud):
+        return audio[:0]
+    margin = int(0.03 * RATE)
+    return audio[max(0, loud[0] - margin):loud[-1] + margin]
+
+
+def turn_alert(name_voice: np.ndarray | None = None) -> np.ndarray:
+    """The player's name, if there is one to say, then the chime, with no gap to wait through."""
+    if name_voice is None:
+        return turn_sound()
+    return np.concatenate([trim_silence(name_voice), turn_sound()])
 
 
 def point_sound() -> np.ndarray:

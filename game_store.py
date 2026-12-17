@@ -42,6 +42,16 @@ CREATE TABLE IF NOT EXISTS attempts (
     agree           INTEGER NOT NULL,
     point           INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS solo_attempts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id      INTEGER NOT NULL,
+    at           TEXT NOT NULL,
+    question     TEXT NOT NULL,
+    card_answer  TEXT NOT NULL,
+    language     TEXT NOT NULL,
+    said         TEXT NOT NULL,
+    correct      INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -75,6 +85,13 @@ class Verdict:
     def point(self) -> bool:
         """Both players must be right and agree with each other."""
         return self.p1.correct and self.p2.correct and self.agree
+
+
+@dataclass
+class SoloVerdict:
+    answer: PlayerAnswer
+    reason: str
+    card_answer_translation: str
 
 
 def now() -> str:
@@ -150,6 +167,15 @@ class Store:
             if not v.point:
                 self.db.execute("UPDATE cards SET wrong_count = wrong_count + 1 WHERE id = ?",
                                 (card.id,))
+
+    def record_solo_attempt(self, card: Card, verdict: SoloVerdict) -> None:
+        answer = verdict.answer
+        with self.db:
+            self.db.execute(
+                "INSERT INTO solo_attempts (card_id, at, question, card_answer, language, said, correct)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (card.id, now(), card.question, card.answer, answer.language,
+                 answer.said, answer.correct))
 
     def get_setting(self, key: str, default: str = "") -> str:
         row = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()

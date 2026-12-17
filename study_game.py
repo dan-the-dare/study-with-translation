@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Study game for two players who speak different languages.
+Flash card study game for one or two players.
 
 A flash card is read aloud in both languages, each player answers out loud for up
 to 20 seconds (or what the card allows), and the answers are translated into a common language and judged.
@@ -29,9 +29,9 @@ import tkinter as tk
 from tkinter import messagebox
 
 from game_ai import GameAI
-from game_store import DEFAULT_SECONDS, Card, Deck, Store, Verdict
+from game_store import DEFAULT_SECONDS, Card, Deck, SoloVerdict, Store, Verdict
 from game_audio import LANG_NAMES, SAMPLE_RATE, AudioSource, SourceChoice, list_microphones
-from sound import TURN_PHRASES, Mixer, miss_sound, music_loop, point_sound, turn_sound
+from sound import Mixer, miss_sound, music_loop, point_sound, turn_alert
 
 BG, PANEL = "#111111", "#1c1c1c"
 FG, GREY = "#ffffff", "#a8a8a8"
@@ -74,8 +74,9 @@ def music_button(parent, app: "App") -> tk.Label:
 class Picker:
     """A button showing the chosen option that opens a menu of the others."""
 
-    def __init__(self, parent, options: dict[str, str], value: str):
+    def __init__(self, parent, options: dict[str, str], value: str, on_change=None):
         self.options, self.value = options, value
+        self.on_change = on_change
         self.widget = button(parent, "", self._open)
         self._show()
 
@@ -96,6 +97,8 @@ class Picker:
     def _choose(self, key: str) -> None:
         self.value = key
         self._show()
+        if self.on_change is not None:
+            self.on_change()
 
 
 class SetupScreen(tk.Frame):
@@ -108,19 +111,38 @@ class SetupScreen(tk.Frame):
         languages = dict(sorted(LANG_NAMES.items(), key=lambda kv: kv[1]))
         form = tk.Frame(self, bg=BG)
         form.pack(anchor="w")
+        modes = {"two": "Two players", "solo": "One player"}
+        mode = store.get_setting("mode", "two")
+        self.mode = Picker(form, modes, mode if mode in modes else "two", self._update_mode)
+        self._row(form, 0, "Study mode", self.mode.widget)
         self.pickers = {}
+        self.language_rows = {}
+        self.names = {}
+        self.name_rows = []
         rows = (("p1", "Player 1 speaks", "en"), ("p2", "Player 2 speaks", "es"),
-                ("common", "Compare answers in", "en"))
-        for row, (key, text, default) in enumerate(rows):
+                ("common", "Compare answers in", "en"), ("solo_language", "Study language", "en"))
+        row = 1
+        for key, text, default in rows:
+            if key in ("p1", "p2"):
+                entry = tk.Entry(
+                    form, width=18, bg=PANEL, fg=FG, insertbackground=FG, borderwidth=0,
+                    highlightthickness=1, highlightbackground=BTN_BG, highlightcolor=GREEN,
+                    font=("Helvetica", -16))
+                entry.insert(0, store.get_setting(f"{key}_name"))
+                self.names[key] = entry
+                self.name_rows.append(self._row(form, row, f"Player {key[1]} name", entry))
+                row += 1
             saved = store.get_setting(key, default)
             self.pickers[key] = Picker(form, languages, saved if saved in LANG_NAMES else default)
-            self._row(form, row, text, self.pickers[key])
+            self.language_rows[key] = self._row(form, row, text, self.pickers[key].widget)
+            row += 1
+        self._update_mode()
 
         self.sources = {c.label: c for c in app.microphones}
         saved = store.get_setting("microphone")
         names = {name: name for name in self.sources}
         self.mic = Picker(form, names, saved if saved in names else next(iter(names)))
-        self._row(form, len(rows), "Microphone", self.mic)
+        self._row(form, row, "Microphone", self.mic.widget)
 
         self.count = label(self, "", fg=GREY)
         self.count.pack(anchor="w", pady=(16, 8))
@@ -133,9 +155,23 @@ class SetupScreen(tk.Frame):
         self.refresh()
 
     @staticmethod
-    def _row(form, row: int, text: str, picker: Picker) -> None:
-        label(form, text).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 16))
-        picker.widget.grid(row=row, column=1, sticky="w", pady=4)
+    def _row(form, row: int, text: str, widget: tk.Widget) -> tuple[tk.Label, tk.Widget]:
+        caption = label(form, text)
+        caption.grid(row=row, column=0, sticky="w", pady=4, padx=(0, 16))
+        widget.grid(row=row, column=1, sticky="w", pady=4)
+        return caption, widget
+
+    def _update_mode(self) -> None:
+        solo = self.mode.value == "solo"
+        for key, widgets in self.language_rows.items():
+            for widget in widgets:
+                if solo == (key == "solo_language"):
+                    widget.grid()
+                else:
+                    widget.grid_remove()
+        for widgets in self.name_rows:
+            for widget in widgets:
+                widget.grid_remove() if solo else widget.grid()
 
     def refresh(self) -> None:
         n = len(self.app.store.cards())
@@ -144,11 +180,24 @@ class SetupScreen(tk.Frame):
         set_enabled(self.start_btn, n > 0)
 
     def start(self) -> None:
-        for key, picker in self.pickers.items():
-            self.app.store.set_setting(key, picker.value)
-        self.app.store.set_setting("microphone", self.mic.value)
-        self.app.show_game((self.pickers["p1"].value, self.pickers["p2"].value),
-                           self.pickers["common"].value, self.sources[self.mic.value])
+        store = self.app.store
+        store.set_setting("mode", self.mode.value)
+        store.set_setting("microphone", self.mic.value)
+        if self.mode.value == "solo":
+            language = self.pickers["solo_language"].value
+            store.set_setting("solo_language", language)
+            self.app.show_game((language,), language, self.sources[self.mic.value])
+        else:
+            for key in ("p1", "p2", "common"):
+                store.set_setting(key, self.pickers[key].value)
+            names = []
+            for key, entry in self.names.items():
+                name = entry.get().strip()
+                store.set_setting(f"{key}_name", name)
+                names.append(name or f"Player {key[1]}")
+            self.app.show_game((self.pickers["p1"].value, self.pickers["p2"].value),
+                               self.pickers["common"].value, self.sources[self.mic.value],
+                               tuple(names))
 
 
 class EditorScreen(tk.Frame):
@@ -318,15 +367,16 @@ class EditorScreen(tk.Frame):
 class GameScreen(tk.Frame):
     """One run through the deck.
 
-    A round goes: reading -> ready -> announcing -> recording for one player, the
-    same for the other (who goes first is random), then judging -> result. Network
-    and audio work happens on threads that post back with `_post`; anything from an
-    earlier round is ignored.
+    Each round reads the question, records each player's turn, then grades the answers.
+    Network and audio workers post back with `_post`; earlier rounds are ignored.
     """
 
-    def __init__(self, app: "App", languages: tuple[str, str], common: str, source: SourceChoice):
+    def __init__(self, app: "App", languages: tuple[str, ...], common: str, source: SourceChoice,
+                 names: tuple[str, ...] = ()):
         super().__init__(app.root, bg=BG)
         self.app, self.languages, self.common = app, languages, common
+        self.names = names  # empty in solo play
+        self.solo = len(languages) == 1
         self.events: queue.Queue = queue.Queue()
         self.closed = False
         self.round = 0
@@ -337,7 +387,7 @@ class GameScreen(tk.Frame):
         self.record_lock = threading.Lock()
         self.blocks: list[np.ndarray] | None = None  # a list only while recording
         self.record_started = 0.0
-        self.order = [0, 1]  # which player answers first and second on this card
+        self.order: list[int] = []  # player indices in turn order for this card
         self.clips: dict[int, np.ndarray] = {}  # by player
         self.stop_sound = threading.Event()
         self.reader: threading.Thread | None = None
@@ -381,7 +431,7 @@ class GameScreen(tk.Frame):
         except Exception as e:
             self.status.configure(text=f"⚠ Could not open the microphone: {e}", fg=RED)
         threading.Thread(target=self.mic.watch, args=(self.mic_stop,), daemon=True).start()
-        threading.Thread(target=self._prepare_turn_voices, daemon=True).start()
+        threading.Thread(target=self._prepare_name_voices, daemon=True).start()
         self.after(50, self._poll)
         self.next_card()
 
@@ -410,10 +460,10 @@ class GameScreen(tk.Frame):
     def _mic_status(self, ok: bool, message: str) -> None:
         self.status.configure(text="" if ok else f"⚠ {message}", fg=GREY if ok else RED)
 
-    def _prepare_turn_voices(self) -> None:
-        """Voices "it's your turn" ahead of time, so turns start without a delay."""
-        for code in set(self.languages):
-            self.app.turn_voice(code)
+    def _prepare_name_voices(self) -> None:
+        """Voices the players' names ahead of time, so turns start without a delay."""
+        for name in self.names:
+            self.app.name_voice(name)
 
     def _new_sound(self) -> threading.Event:
         """Cuts off whatever this screen is playing; the result cuts off the next sound."""
@@ -448,7 +498,7 @@ class GameScreen(tk.Frame):
     def _show_card(self) -> None:
         card = self.card
         parts = []
-        if card.wrong_count:
+        if not self.solo and card.wrong_count:
             times = "time" if card.wrong_count == 1 else "times"
             parts.append((f"Missed {card.wrong_count} {times} before", "missed"))
         shown = []
@@ -458,12 +508,13 @@ class GameScreen(tk.Frame):
                 shown.append(text)
                 parts.append((LANG_NAMES[code], "small"))
                 parts.append((text, "question"))
-        if not shown:
+        if not shown and not self.solo:
             parts.append((card.question, "question"))
         parts.append((f"⏱ {card.seconds} seconds to answer", "small"))
-        first = self.order[0]
-        parts.append((f"\n🎲 Player {first + 1} ({LANG_NAMES[self.languages[first]]}) answers first",
-                      "heading"))
+        if not self.solo:
+            first = self.order[0]
+            parts.append((f"\n🎲 {self.names[first]} ({LANG_NAMES[self.languages[first]]}) answers first",
+                          "heading"))
         self._write(*parts)
 
     # -- a round -------------------------------------------------------------- #
@@ -475,7 +526,7 @@ class GameScreen(tk.Frame):
         if card_id is None:
             return self._finished()
         self.card = self.app.store.card(card_id)
-        self.order = random.sample((0, 1), 2)
+        self.order = [0] if self.solo else random.sample((0, 1), 2)
         self.clips, self.spoken = {}, []
         self.status.configure(text="")
         self.timer.configure(text="")
@@ -535,26 +586,31 @@ class GameScreen(tk.Frame):
     def _ready(self) -> None:
         """Waiting for the next player to press Start."""
         player = self._player()
-        self._main(f"Start Player {player + 1}  ({LANG_NAMES[self.languages[player]]})",
-                   self.start_turn)
+        if self.solo:
+            key = (self.card.id, self.card.question, self.languages[player])
+            if key in self.translations:
+                self._main("Start answering", self.start_turn)
+            else:
+                self._main("Retry question", self.replay)
+        else:
+            self._main(f"Start {self.names[player]}  ({LANG_NAMES[self.languages[player]]})",
+                       self.start_turn)
         set_enabled(self.replay_btn, True)
         self.timer.configure(text="")
 
     def start_turn(self) -> None:
-        """Plays the turn sound and "it's your turn", then starts recording."""
+        """Alerts the player (by name when there are two), then starts recording."""
         player = self._player()
         stop = self._new_sound()
         self.app.mixer.held = True  # no music until the answer is recorded
-        self._main(f"Get ready, Player {player + 1}…")
+        self._main("Get ready…" if self.solo else f"Get ready, {self.names[player]}…")
         set_enabled(self.replay_btn, False)
         self.status.configure(text="")
-        round_id, language = self.round, self.languages[player]
+        round_id, name = self.round, None if self.solo else self.names[player]
 
         def work() -> None:
-            self.app.mixer.play(turn_sound(), stop)
-            voice = self.app.turn_voice(language)
-            if voice is not None:
-                self.app.mixer.play(voice, stop)
+            voice = None if name is None else self.app.name_voice(name)
+            self.app.mixer.play(turn_alert(voice), stop)
             if not stop.is_set():
                 self._post(round_id, self.start_recording)
 
@@ -565,7 +621,8 @@ class GameScreen(tk.Frame):
         with self.record_lock:
             self.blocks = []
         self.record_started = time.monotonic()
-        self.status.configure(text=f"🔴 Player {self._player() + 1}, say your answer", fg=RED)
+        prompt = "Say your answer" if self.solo else f"{self.names[self._player()]}, say your answer"
+        self.status.configure(text=f"🔴 {prompt}", fg=RED)
         self._main("Done", self.stop_recording)
         self._tick(self.round, self.record_started)
 
@@ -597,10 +654,33 @@ class GameScreen(tk.Frame):
             return self._ready()
         self.clips[self._player()] = audio
         self.status.configure(text="")
-        if len(self.clips) < 2:
+        if self.solo:
+            self.judge_solo()
+        elif len(self.clips) < 2:
             self._ready()
         else:
             self.judge()
+
+    def judge_solo(self, transcript: str | None = None) -> None:
+        self._main("Checking answer…")
+        set_enabled(self.replay_btn, False)
+        self.status.configure(text="Checking your answer…", fg=GREY)
+        round_id, card, ai = self.round, self.card, self.app.ai
+        clip, language = self.clips[0], self.languages[0]
+
+        def work() -> None:
+            said = transcript
+            try:
+                if said is None:
+                    said = ai.transcribe(clip, language)
+                verdict = ai.judge_solo(card, said, language)
+            except Exception as e:
+                print(f"checking solo answer failed: {e!r}", file=sys.stderr)
+                self._post(round_id, self._judge_failed, str(e), lambda: self.judge_solo(said))
+            else:
+                self._post(round_id, self._show_solo_verdict, verdict)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def judge(self) -> None:
         self._main("Checking answers…")
@@ -622,19 +702,36 @@ class GameScreen(tk.Frame):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _judge_failed(self, message: str) -> None:
+    def _judge_failed(self, message: str, retry=None) -> None:
+        answers = "your answer" if self.solo else "the answers"
         self.status.configure(
-            text=f"⚠ Couldn't check the answers (nothing was counted): {message[:150]}", fg=ORANGE)
-        self._main("Retry", self.judge)
+            text=f"⚠ Couldn't check {answers} (nothing was counted): {message[:150]}", fg=ORANGE)
+        self._main("Retry", retry or self.judge)
+
+    def _score_answer(self, point: bool) -> None:
+        self.deck.finish_current(point)
+        sound = point_sound() if point else miss_sound()
+        threading.Thread(target=self.app.mixer.play, args=(sound, self._new_sound()),
+                         daemon=True).start()
+        self._show_score()
+
+    def _show_solo_verdict(self, verdict: SoloVerdict) -> None:
+        card, answer = self.card, verdict.answer
+        self.app.store.record_solo_attempt(card, verdict)
+        self._score_answer(answer.correct)
+        question = self.translations[(card.id, card.question, answer.language)]
+        self._write(("✔ Correct!" if answer.correct else "✘ Review this card",
+                     "good" if answer.correct else "bad"),
+                    (verdict.reason, "text"),
+                    ("\nYour answer", "heading"), (answer.said or "(no answer heard)", "text"),
+                    ("\nCard answer", "heading"), (verdict.card_answer_translation, "text"),
+                    (f"\nQuestion: {question}", "small"))
+        self._continue_from_result()
 
     def _show_verdict(self, v: Verdict) -> None:
         card = self.card
         self.app.store.record_attempt(card, v)
-        self.deck.finish_current(v.point)
-        sound = point_sound() if v.point else miss_sound()
-        threading.Thread(target=self.app.mixer.play, args=(sound, self._new_sound()),
-                         daemon=True).start()
-        self._show_score()
+        self._score_answer(v.point)
         misses = self.app.store.card(card.id).wrong_count
         times = "time" if misses == 1 else "times"
         parts = [("✔ Point!" if v.point else f"✘ No point. Missed {misses} {times}.",
@@ -643,7 +740,7 @@ class GameScreen(tk.Frame):
             parts.append((v.reason, "text"))
         for n, p in enumerate((v.p1, v.p2), 1):
             mark = "✔ correct" if p.correct else "✘ not correct"
-            parts.append((f"\nPlayer {n}: {mark}", "heading"))
+            parts.append((f"\n{self.names[n - 1]}: {mark}", "heading"))
             if p.said:
                 parts.append((p.translation, "text"))
                 if p.language != self.common:
@@ -656,6 +753,9 @@ class GameScreen(tk.Frame):
             parts.append((card.answer, "small"))
         parts.append((f"\nQuestion: {card.question}", "small"))
         self._write(*parts)
+        self._continue_from_result()
+
+    def _continue_from_result(self) -> None:
         self.status.configure(text="")
         self._main("Next card ▶" if self.deck.queue else "See the score ▶", self.next_card)
 
@@ -674,19 +774,19 @@ class App:
                  mixer: Mixer):
         self.root, self.store, self.ai, self.microphones = root, store, ai, microphones
         self.mixer = mixer
-        self.turn_voices: dict[str, np.ndarray] = {}  # language -> "it's your turn"
+        self.name_voices: dict[str, np.ndarray] = {}  # player name -> the name spoken
         self.screen: tk.Frame | None = None
         self.game_args: tuple | None = None
         self.show_setup()
 
-    def turn_voice(self, language: str) -> np.ndarray | None:
-        """"It's your turn" spoken in `language`, or None if it can't be made. Any thread."""
-        if language not in self.turn_voices:
+    def name_voice(self, name: str) -> np.ndarray | None:
+        """The player's name spoken aloud, or None if it can't be made. Any thread."""
+        if name not in self.name_voices:
             try:
-                self.turn_voices[language] = self.ai.speech(TURN_PHRASES[language])
+                self.name_voices[name] = self.ai.speech(name)
             except Exception as e:
-                print(f"could not voice the turn announcement: {e!r}", file=sys.stderr)
-        return self.turn_voices.get(language)
+                print(f"could not voice a player's name: {e!r}", file=sys.stderr)
+        return self.name_voices.get(name)
 
     def toggle_music(self) -> None:
         self.mixer.music_on = not self.mixer.music_on
@@ -706,8 +806,9 @@ class App:
     def show_editor(self) -> None:
         self._show(lambda: EditorScreen(self))
 
-    def show_game(self, languages: tuple[str, str], common: str, source: SourceChoice) -> None:
-        self.game_args = (languages, common, source)
+    def show_game(self, languages: tuple[str, ...], common: str, source: SourceChoice,
+                  names: tuple[str, ...] = ()) -> None:
+        self.game_args = (languages, common, source, names)
         self._show(lambda: GameScreen(self, *self.game_args))
 
     def restart_game(self) -> None:
@@ -724,7 +825,7 @@ class App:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Two-player, two-language flash card study game.")
+    parser = argparse.ArgumentParser(description="Flash card study game for one or two players.")
     parser.add_argument("--db", default=str(Path(__file__).resolve().parent / "data" / "study.db"),
                         help="where cards, answers and settings are saved")
     args = parser.parse_args()

@@ -1,3 +1,4 @@
+import json
 import random
 import sqlite3
 import sys
@@ -5,15 +6,17 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from game_store import Deck, PlayerAnswer, Store, Verdict  # noqa: E402
-from game_audio import LANG_NAMES  # noqa: E402
-from sound import (RATE, TURN_PHRASES, Mixer, miss_sound, music_loop,  # noqa: E402
-                   point_sound, turn_sound)
+from game_ai import GameAI  # noqa: E402
+from game_store import Card, Deck, PlayerAnswer, SoloVerdict, Store, Verdict  # noqa: E402
+from sound import (RATE, Mixer, miss_sound, music_loop, point_sound,  # noqa: E402
+                   turn_alert, turn_sound)
 
 
 def verdict(p1: bool, p2: bool, agree: bool) -> Verdict:
@@ -56,6 +59,21 @@ class StoreTest(unittest.TestCase):
         self.store.record_attempt(card, verdict(True, True, True))
         self.assertEqual(self.store.card(card.id).wrong_count, 3)
 
+    def test_solo_attempts_survive_reopening_separately_from_two_player_attempts(self):
+        card = self.store.add_card("Capital of France?", "Paris")
+        self.store.record_attempt(card, verdict(True, False, False))
+        self.store.db.execute("DROP TABLE solo_attempts")  # Database created before solo mode.
+        self.reopen()
+        self.store.record_solo_attempt(card, SoloVerdict(PlayerAnswer("es", "Madrid"), "No", "París"))
+        self.store.record_solo_attempt(
+            card, SoloVerdict(PlayerAnswer("es", "París", correct=True), "Sí", "París"))
+        self.reopen()
+        rows = self.store.db.execute(
+            "SELECT card_id, language, said, correct FROM solo_attempts ORDER BY id").fetchall()
+        self.assertEqual(rows, [(card.id, "es", "Madrid", 0), (card.id, "es", "París", 1)])
+        self.assertEqual(self.store.db.execute("SELECT point FROM attempts").fetchall(), [(0,)])
+        self.assertEqual(self.store.card(card.id).wrong_count, 1)
+
     def test_edit_and_delete(self):
         card = self.store.add_card("Q", "A")
         self.store.update_card(card.id, "Q2", "A2", "90")
@@ -96,6 +114,33 @@ class StoreTest(unittest.TestCase):
                 self.store.add_card(question, answer)
 
 
+class SoloJudgeTest(unittest.TestCase):
+    def test_solo_grades_one_transcript_and_disallows_points_for_silence(self):
+        ai = GameAI.__new__(GameAI)
+        ai.client = Mock()
+        create = ai.client.chat.completions.create
+        card = Card(1, "Capital of France?", "Paris")
+        cases = (("París", True, True), ("Madrid", False, False), ("", True, False))
+        for transcript, model_correct, correct in cases:
+            with self.subTest(transcript=transcript):
+                payload = {"correct": model_correct, "reason": "Comentario",
+                           "card_answer_translation": "París"}
+                create.reset_mock(return_value=True)
+                create.return_value = SimpleNamespace(choices=[
+                    SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))])
+
+                result = ai.judge_solo(card, transcript, "es")
+
+                self.assertEqual(result.answer, PlayerAnswer("es", transcript, correct=correct))
+                self.assertEqual(result.card_answer_translation, "París")
+                self.assertEqual(result.reason, "Comentario")
+                create.assert_called_once()
+                messages = create.call_args.kwargs["messages"]
+                self.assertIn("Spanish", messages[0]["content"])
+                self.assertEqual(json.loads(messages[1]["content"]), {
+                    "question": card.question, "card_answer": card.answer, "transcript": transcript})
+
+
 class DeckTest(unittest.TestCase):
     def test_each_new_game_is_shuffled(self):
         rng = random.Random(1)
@@ -122,8 +167,14 @@ class DeckTest(unittest.TestCase):
 
 
 class SoundTest(unittest.TestCase):
-    def test_every_language_has_a_turn_phrase(self):
-        self.assertEqual(set(TURN_PHRASES), set(LANG_NAMES))
+    def test_turn_alert_is_the_trimmed_name_then_the_chime(self):
+        silence = np.zeros(RATE, dtype=np.float32)
+        voice = np.full(RATE // 4, 0.5, dtype=np.float32)
+        alert = turn_alert(np.concatenate([silence, voice, silence]))
+        chime = turn_sound()
+        np.testing.assert_array_equal(alert[-len(chime):], chime)
+        self.assertLess(len(alert), len(voice) + len(chime) + RATE // 10)
+        np.testing.assert_array_equal(turn_alert(), chime)
 
     def test_music_and_effects_are_audible_and_do_not_clip(self):
         for make in (music_loop, turn_sound, point_sound, miss_sound):
