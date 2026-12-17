@@ -81,12 +81,27 @@ def turn_alert(name_voice: np.ndarray | None = None) -> np.ndarray:
     return np.concatenate([trim_silence(name_voice), turn_sound()])
 
 
-def point_sound() -> np.ndarray:
-    """A quick rising fanfare."""
-    brass = dict(harmonics=(1.0, 0.6, 0.35, 0.2), release=0.12)
-    return sequence(1.3, [(0.0, tone(72, 0.16, 0.4, **brass)), (0.13, tone(76, 0.16, 0.4, **brass)),
-                          (0.26, tone(79, 0.16, 0.4, **brass)), (0.39, tone(84, 0.85, 0.4, **brass)),
-                          (0.39, tone(76, 0.85, 0.25, **brass))])
+def applause_sound() -> np.ndarray:
+    """A short burst of applause: lots of hand claps that swell and then die away."""
+    seconds, clap_seconds = 1.5, 0.03
+    rng = np.random.default_rng(7)  # the same applause every time
+    n = int(clap_seconds * RATE)
+    pitches = np.fft.rfftfreq(n, 1 / RATE)
+    fade = np.exp(-np.arange(n) / (0.006 * RATE)) * np.minimum(1.0, np.arange(n) / (0.001 * RATE))
+
+    def clap() -> np.ndarray:
+        """A tick of noise, mostly around the pitch of one pair of cupped hands."""
+        hands = rng.uniform(900, 2500)
+        noise = np.fft.rfft(rng.standard_normal(n)) * np.exp(-((pitches - hands) / 900) ** 2)
+        burst = np.fft.irfft(noise, n) * fade
+        return (rng.uniform(0.3, 1.0) * burst / np.abs(burst).max()).astype(np.float32)
+
+    starts = rng.uniform(0.0, seconds - clap_seconds, 180)
+    out = sequence(seconds, [(start, clap()) for start in starts])
+    t = np.arange(len(out)) / RATE
+    swell = np.minimum(1.0, t / 0.15) * np.minimum(1.0, (seconds - t) / 0.7)
+    out *= swell.astype(np.float32)
+    return out * (0.8 / np.abs(out).max())
 
 
 def miss_sound() -> np.ndarray:

@@ -32,7 +32,7 @@ from game_ai import GameAI
 from game_store import DEFAULT_SECONDS, Card, Deck, SoloVerdict, Store, Verdict
 from game_audio import LANG_NAMES, SAMPLE_RATE, AudioSource, SourceChoice, list_microphones
 from music import playlist
-from sound import Mixer, miss_sound, point_sound, turn_alert
+from sound import Mixer, applause_sound, miss_sound, turn_alert
 
 BG, PANEL = "#111111", "#1c1c1c"
 FG, GREY = "#ffffff", "#a8a8a8"
@@ -847,7 +847,7 @@ class GameScreen(tk.Frame):
         self.deck.finish_current(point)
         self.app.store.save_game(self.mode, self.deck)
         self.scored = True
-        self._play(point_sound() if point else miss_sound())
+        self._play(applause_sound() if point else miss_sound())
         self._show_score()
         if not point:
             self.override_btn.pack(side="left", padx=8)
@@ -862,7 +862,7 @@ class GameScreen(tk.Frame):
         self.app.store.override_attempt(self.attempt_id, self.solo)
         self.deck.override_miss(self.card.id)
         self.app.store.save_game(self.mode, self.deck)
-        self._play(point_sound())
+        self._play(applause_sound())
         self._show_score()
         self.body.configure(state="normal")
         self.body.delete("1.0", "2.0")  # the result line

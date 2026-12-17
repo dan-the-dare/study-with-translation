@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from game_ai import GameAI  # noqa: E402
 from game_store import Card, Deck, PlayerAnswer, SoloVerdict, Store, Verdict  # noqa: E402
 from music import SONGS, parse_melody, playlist  # noqa: E402
-from sound import (RATE, SONG_SECONDS, Mixer, miss_sound, point_sound,  # noqa: E402
+from sound import (RATE, SONG_SECONDS, Mixer, applause_sound, miss_sound,  # noqa: E402
                    turn_alert, turn_sound)
 
 
@@ -245,7 +245,7 @@ class SoundTest(unittest.TestCase):
         np.testing.assert_array_equal(turn_alert(), chime)
 
     def test_music_and_effects_are_audible_and_do_not_clip(self):
-        sounds = [turn_sound(), point_sound(), miss_sound(), *playlist()]
+        sounds = [turn_sound(), applause_sound(), miss_sound(), *playlist()]
         for i, sound in enumerate(sounds):
             peak = np.abs(sound).max()
             self.assertTrue(0.1 < peak < 1.0, f"sound {i} peaks at {peak}")
