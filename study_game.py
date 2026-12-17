@@ -484,6 +484,7 @@ class GameScreen(tk.Frame):
         app.store.save_game(self.mode, self.deck)
         self.card: Card | None = None
         self.scored = False  # whether this round's result has been counted
+        self.attempt_id = 0  # this round's saved result
         self.fix: CardFix | None = None  # open while the card is being corrected
 
         self.record_lock = threading.Lock()
@@ -510,6 +511,8 @@ class GameScreen(tk.Frame):
         self.replay_btn.pack(side="left", padx=8)
         self.edit_btn = button(footer, "✎ Edit card", self.edit_card)
         self.edit_btn.pack(side="left")
+        # Shown only after a miss, for when the game misunderstood.
+        self.override_btn = button(footer, "✔ Mark as correct", self.mark_correct)
         self.status = label(self, "", 15, GREY)
         self.status.pack(side="bottom", fill="x")
         self.status.bind("<Configure>",
@@ -626,6 +629,7 @@ class GameScreen(tk.Frame):
     def next_card(self) -> None:
         self.round += 1
         self.scored = False
+        self.override_btn.pack_forget()
         card_id = self.deck.current()
         self._show_score()
         if card_id is None:
@@ -843,14 +847,32 @@ class GameScreen(tk.Frame):
         self.deck.finish_current(point)
         self.app.store.save_game(self.mode, self.deck)
         self.scored = True
-        sound = point_sound() if point else miss_sound()
+        self._play(point_sound() if point else miss_sound())
+        self._show_score()
+        if not point:
+            self.override_btn.pack(side="left", padx=8)
+
+    def _play(self, sound: np.ndarray) -> None:
         threading.Thread(target=self.app.mixer.play, args=(sound, self._new_sound()),
                          daemon=True).start()
+
+    def mark_correct(self) -> None:
+        """The players say the game got it wrong: the miss becomes a point."""
+        self.override_btn.pack_forget()
+        self.app.store.override_attempt(self.attempt_id, self.solo)
+        self.deck.override_miss(self.card.id)
+        self.app.store.save_game(self.mode, self.deck)
+        self._play(point_sound())
         self._show_score()
+        self.body.configure(state="normal")
+        self.body.delete("1.0", "2.0")  # the result line
+        self.body.insert("1.0", "✔ Marked as correct\n", "good")
+        self.body.configure(state="disabled")
+        self._continue_from_result()
 
     def _show_solo_verdict(self, verdict: SoloVerdict) -> None:
         card, answer = self.card, verdict.answer
-        self.app.store.record_solo_attempt(card, verdict)
+        self.attempt_id = self.app.store.record_solo_attempt(card, verdict)
         self._score_answer(answer.correct)
         question = self.translations[(card.id, card.question, answer.language)]
         self._write(("✔ Correct!" if answer.correct else "✘ Review this card",
@@ -863,7 +885,7 @@ class GameScreen(tk.Frame):
 
     def _show_verdict(self, v: Verdict) -> None:
         card = self.card
-        self.app.store.record_attempt(card, v)
+        self.attempt_id = self.app.store.record_attempt(card, v)
         self._score_answer(v.point)
         misses = self.app.store.card(card.id).wrong_count
         times = "time" if misses == 1 else "times"

@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     p2_translation  TEXT NOT NULL,
     p2_correct      INTEGER NOT NULL,
     agree           INTEGER NOT NULL,
-    point           INTEGER NOT NULL
+    point           INTEGER NOT NULL,
+    -- Set when the players marked a miss as correct; the columns above keep the game's judgment.
+    overridden      INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS solo_attempts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -53,7 +55,8 @@ CREATE TABLE IF NOT EXISTS solo_attempts (
     card_answer  TEXT NOT NULL,
     language     TEXT NOT NULL,
     said         TEXT NOT NULL,
-    correct      INTEGER NOT NULL
+    correct      INTEGER NOT NULL,
+    overridden   INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
@@ -122,6 +125,12 @@ class Store:
             with self.db:
                 self.db.execute("ALTER TABLE cards ADD COLUMN private INTEGER NOT NULL DEFAULT 1")
 
+        for table in ("attempts", "solo_attempts"):
+            if "overridden" not in [row[1] for row in self.db.execute(f"PRAGMA table_info({table})")]:
+                with self.db:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN"
+                                    " overridden INTEGER NOT NULL DEFAULT 0")
+
     def add_card(self, question: str, answer: str,
                  seconds: int | str = DEFAULT_SECONDS, private: bool = True) -> Card:
         question, answer, seconds = self._clean(question, answer, seconds)
@@ -169,10 +178,10 @@ class Store:
             "SELECT id, question, answer, wrong_count, seconds, private FROM cards"
             " WHERE ? OR NOT private ORDER BY id", (include_private,))]
 
-    def record_attempt(self, card: Card, v: Verdict) -> None:
+    def record_attempt(self, card: Card, v: Verdict) -> int:
         """Saves both answers and, if no point was won, counts a miss against the card."""
         with self.db:
-            self.db.execute(
+            cur = self.db.execute(
                 "INSERT INTO attempts (card_id, at, question, card_answer,"
                 " p1_language, p1_said, p1_translation, p1_correct,"
                 " p2_language, p2_said, p2_translation, p2_correct, agree, point)"
@@ -184,15 +193,29 @@ class Store:
             if not v.point:
                 self.db.execute("UPDATE cards SET wrong_count = wrong_count + 1 WHERE id = ?",
                                 (card.id,))
+        return cur.lastrowid
 
-    def record_solo_attempt(self, card: Card, verdict: SoloVerdict) -> None:
+    def record_solo_attempt(self, card: Card, verdict: SoloVerdict) -> int:
         answer = verdict.answer
         with self.db:
-            self.db.execute(
+            cur = self.db.execute(
                 "INSERT INTO solo_attempts (card_id, at, question, card_answer, language, said, correct)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (card.id, now(), card.question, card.answer, answer.language,
                  answer.said, answer.correct))
+        return cur.lastrowid
+
+    def override_attempt(self, attempt_id: int, solo: bool) -> None:
+        """Marks a missed answer as correct after all."""
+        with self.db:
+            if solo:  # solo misses aren't counted against the card
+                self.db.execute("UPDATE solo_attempts SET overridden = 1 WHERE id = ?",
+                                (attempt_id,))
+            else:
+                self.db.execute("UPDATE cards SET wrong_count = wrong_count - 1 WHERE id ="
+                                " (SELECT card_id FROM attempts WHERE id = ? AND NOT overridden)",
+                                (attempt_id,))
+                self.db.execute("UPDATE attempts SET overridden = 1 WHERE id = ?", (attempt_id,))
 
     def save_game(self, mode: str, deck: Deck) -> None:
         """Keeps an unfinished game, one per study mode; a finished one is forgotten."""
@@ -257,3 +280,10 @@ class Deck:
         else:
             self.misses += 1
             self.queue.insert(min(RETURN_AFTER, len(self.queue)), card_id)
+
+    def override_miss(self, card_id: int) -> None:
+        """Turns a card's just-counted miss into its point."""
+        self.queue.remove(card_id)
+        self.done.append(card_id)
+        self.points += 1
+        self.misses -= 1

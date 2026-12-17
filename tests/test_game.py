@@ -75,6 +75,23 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.store.db.execute("SELECT point FROM attempts").fetchall(), [(0,)])
         self.assertEqual(self.store.card(card.id).wrong_count, 1)
 
+    def test_miss_marked_correct_is_uncounted_and_remembered(self):
+        card = self.store.add_card("Q", "A")
+        for table in ("attempts", "solo_attempts"):  # Database created before overrides.
+            self.store.db.execute(f"ALTER TABLE {table} DROP COLUMN overridden")
+        self.reopen()
+        two = self.store.record_attempt(card, verdict(True, False, False))
+        solo = self.store.record_solo_attempt(
+            card, SoloVerdict(PlayerAnswer("en", "A"), "No", "A"))
+        for _ in range(2):  # a repeat changes nothing
+            self.store.override_attempt(two, solo=False)
+        self.store.override_attempt(solo, solo=True)
+        self.reopen()
+        self.assertEqual(self.store.card(card.id).wrong_count, 0)
+        for table in ("attempts", "solo_attempts"):
+            self.assertEqual(
+                self.store.db.execute(f"SELECT overridden FROM {table}").fetchall(), [(1,)])
+
     def test_edit_and_delete(self):
         card = self.store.add_card("Q", "A")
         self.store.update_card(card.id, "Q2", "A2", "90")
@@ -195,6 +212,14 @@ class DeckTest(unittest.TestCase):
         missed = deck.current()
         deck.finish_current(False)
         self.assertEqual(deck.queue.index(missed), 3)
+
+    def test_overridden_miss_scores_the_card(self):
+        deck = Deck(list(range(6)), random.Random(1))
+        missed = deck.current()
+        deck.finish_current(False)
+        deck.override_miss(missed)
+        self.assertNotIn(missed, deck.queue)
+        self.assertEqual((deck.done, deck.points, deck.misses), ([missed], 1, 0))
 
     def test_every_card_is_played_until_it_scores(self):
         deck = Deck([1, 2], random.Random(1))
