@@ -393,6 +393,53 @@ class EditorScreen(tk.Frame):
             self.app.show_setup()
 
 
+class CardFix(tk.Frame):
+    """Covers the game to correct the current card's question or answer."""
+
+    def __init__(self, game: "GameScreen", card: Card):
+        super().__init__(game, bg=BG)
+        self.game, self.card = game, card
+        label(self, "Edit card", 24, bold=True).pack(anchor="w")
+        self.question = self._field("Question", card.question)
+        self.answer = self._field("Answer", card.answer)
+
+        buttons = tk.Frame(self, bg=BG)
+        buttons.pack(fill="x", pady=(12, 0))
+        button(buttons, "Save changes", self.save, primary=True).pack(side="left")
+        button(buttons, "Cancel", game.close_fix).pack(side="left", padx=8)
+        self.note = label(buttons, "", fg=ORANGE)
+        self.note.pack(side="left", padx=12)
+
+        self.place(x=0, y=0, relwidth=1, relheight=1)
+        self.question.focus_set()
+
+    def _field(self, title: str, value: str) -> tk.Text:
+        label(self, title, 13, GREY).pack(anchor="w", pady=(12, 2))
+        text = tk.Text(self, height=5, wrap="word", bg=PANEL, fg=FG, insertbackground=FG,
+                       highlightthickness=1, highlightbackground=BTN_BG, highlightcolor=GREEN,
+                       borderwidth=0, padx=8, pady=6, font=("Helvetica", -15), undo=True)
+        text.pack(fill="x")
+        text.insert("1.0", value)
+        text.edit_reset()
+
+        def focus_next(event):
+            event.widget.tk_focusNext().focus_set()
+            return "break"
+
+        text.bind("<Tab>", focus_next)
+        return text
+
+    def save(self) -> None:
+        store = self.game.app.store
+        try:
+            store.update_card(self.card.id, self.question.get("1.0", "end"),
+                              self.answer.get("1.0", "end"), self.card.seconds)
+        except ValueError as e:
+            self.note.configure(text=str(e))
+            return
+        self.game.card_fixed(store.card(self.card.id))
+
+
 class GameScreen(tk.Frame):
     """One run through the deck.
 
@@ -412,6 +459,8 @@ class GameScreen(tk.Frame):
         self.translations: dict[tuple[int, str, str], str] = {}  # (card, question, language)
         self.deck = Deck([c.id for c in app.store.cards(include_private)])
         self.card: Card | None = None
+        self.scored = False  # whether this round's result has been counted
+        self.fix: CardFix | None = None  # open while the card is being corrected
 
         self.record_lock = threading.Lock()
         self.blocks: list[np.ndarray] | None = None  # a list only while recording
@@ -435,6 +484,8 @@ class GameScreen(tk.Frame):
         self.main_btn.pack(side="left")
         self.replay_btn = button(footer, "🔊 Replay", self.replay)
         self.replay_btn.pack(side="left", padx=8)
+        self.edit_btn = button(footer, "✎ Edit card", self.edit_card)
+        self.edit_btn.pack(side="left")
         self.status = label(self, "", 15, GREY)
         self.status.pack(side="bottom", fill="x")
         self.status.bind("<Configure>",
@@ -550,6 +601,7 @@ class GameScreen(tk.Frame):
 
     def next_card(self) -> None:
         self.round += 1
+        self.scored = False
         card_id = self.deck.current()
         self._show_score()
         if card_id is None:
@@ -568,7 +620,27 @@ class GameScreen(tk.Frame):
         self.timer.configure(text="")
         self.status.configure(text="")
         set_enabled(self.replay_btn, False)
+        set_enabled(self.edit_btn, False)
         self._main("Play again", lambda: self.app.restart_game())
+
+    def edit_card(self) -> None:
+        self._new_sound()  # stop reading while the card is being corrected
+        self.fix = CardFix(self, self.card)
+
+    def close_fix(self) -> None:
+        self.fix.destroy()
+        self.fix = None
+
+    def card_fixed(self, card: Card) -> None:
+        """Carries on with the corrected card; a counted result stays as it was."""
+        old, self.card = self.card, card
+        self.close_fix()
+        note = "Card saved."
+        if self.scored:
+            note += " This result stays as scored."
+        elif card.question != old.question:
+            self.next_card()  # still first in the deck: read it and take the turns again
+        self.status.configure(text=note, fg=GREEN)
 
     def replay(self) -> None:
         self._read(prepare=not self.spoken)  # try again if it failed the first time
@@ -578,6 +650,7 @@ class GameScreen(tk.Frame):
         stop = self._new_sound()
         self._main("Reading the question…")
         set_enabled(self.replay_btn, False)
+        set_enabled(self.edit_btn, True)
         round_id, card, ai = self.round, self.card, self.app.ai
         languages = list(dict.fromkeys(self.languages))
         known = dict(self.translations)
@@ -625,6 +698,7 @@ class GameScreen(tk.Frame):
             self._main(f"Start {self.names[player]}  ({LANG_NAMES[self.languages[player]]})",
                        self.start_turn)
         set_enabled(self.replay_btn, True)
+        set_enabled(self.edit_btn, True)
         self.timer.configure(text="")
 
     def start_turn(self) -> None:
@@ -634,6 +708,7 @@ class GameScreen(tk.Frame):
         self.app.mixer.held = True  # no music until the answer is recorded
         self._main("Get ready…" if self.solo else f"Get ready, {self.names[player]}…")
         set_enabled(self.replay_btn, False)
+        set_enabled(self.edit_btn, False)  # not during a turn
         self.status.configure(text="")
         round_id, name = self.round, None if self.solo else self.names[player]
 
@@ -693,6 +768,7 @@ class GameScreen(tk.Frame):
     def judge_solo(self, transcript: str | None = None) -> None:
         self._main("Checking answer…")
         set_enabled(self.replay_btn, False)
+        set_enabled(self.edit_btn, False)
         self.status.configure(text="Checking your answer…", fg=GREY)
         round_id, card, ai = self.round, self.card, self.app.ai
         clip, language = self.clips[0], self.languages[0]
@@ -714,6 +790,7 @@ class GameScreen(tk.Frame):
     def judge(self) -> None:
         self._main("Checking answers…")
         set_enabled(self.replay_btn, False)
+        set_enabled(self.edit_btn, False)
         self.status.configure(text="Translating and comparing…", fg=GREY)
         round_id, card, ai = self.round, self.card, self.app.ai
         clips = [self.clips[0], self.clips[1]]  # in player order, whoever went first
@@ -736,9 +813,11 @@ class GameScreen(tk.Frame):
         self.status.configure(
             text=f"⚠ Couldn't check {answers} (nothing was counted): {message[:150]}", fg=ORANGE)
         self._main("Retry", retry or self.judge)
+        set_enabled(self.edit_btn, True)
 
     def _score_answer(self, point: bool) -> None:
         self.deck.finish_current(point)
+        self.scored = True
         sound = point_sound() if point else miss_sound()
         threading.Thread(target=self.app.mixer.play, args=(sound, self._new_sound()),
                          daemon=True).start()
@@ -787,6 +866,7 @@ class GameScreen(tk.Frame):
     def _continue_from_result(self) -> None:
         self.status.configure(text="")
         self._main("Next card ▶" if self.deck.queue else "See the score ▶", self.next_card)
+        set_enabled(self.edit_btn, True)
 
     def close(self) -> None:
         self.closed = True
