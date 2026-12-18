@@ -614,6 +614,7 @@ class GameScreen(tk.Frame):
         self.clips: dict[int, np.ndarray] = {}  # by player
         self.stop_sound = threading.Event()
         self.reader: threading.Thread | None = None
+        self.reading = False
         self.spoken: list[np.ndarray] = []  # the question as audio, for Replay
 
         header = tk.Frame(self, bg=BG)
@@ -775,27 +776,36 @@ class GameScreen(tk.Frame):
         self._new_sound()  # stop reading while the card is being corrected
         self.fix = CardFix(self, self.card)
 
-    def close_fix(self) -> None:
+    def close_fix(self, resume_reading: bool = True) -> None:
         self.fix.destroy()
         self.fix = None
+        if resume_reading and self.reading:
+            self.replay()
 
     def card_fixed(self, card: Card) -> None:
         """Carries on with the corrected card; a counted result stays as it was."""
         old, self.card = self.card, card
-        self.close_fix()
+        question_changed = not self.scored and card.question != old.question
+        self.close_fix(resume_reading=not question_changed)
         note = "Card saved."
         if self.scored:
             note += " This result stays as scored."
-        elif card.question != old.question:
+        elif question_changed:
             self.next_card()  # still first in the deck: read it and take the turns again
         self.status.configure(text=note, fg=GREEN)
 
     def replay(self) -> None:
+        with self.record_lock:
+            self.blocks = None
+        self.app.mixer.held = False
+        self.timer.configure(text="")
+        self.status.configure(text="")
         self._read(prepare=not self.spoken)  # try again if it failed the first time
 
     def _read(self, prepare: bool) -> None:
         """Reads the question aloud, first translating and voicing it if `prepare`."""
         stop = self._new_sound()
+        self.reading = True
         self._main("Reading the question…")
         set_enabled(self.replay_btn, False)
         set_enabled(self.edit_btn, True)
@@ -805,6 +815,7 @@ class GameScreen(tk.Frame):
 
         def work() -> None:
             spoken = list(self.spoken)
+            error = None
             try:
                 if prepare:
                     texts = []
@@ -816,34 +827,39 @@ class GameScreen(tk.Frame):
                     self._post(round_id, self._show_card)
                     spoken = [ai.speech(t) for t in dict.fromkeys(texts)]
                     self._post(round_id, setattr, self, "spoken", spoken)
-                for audio in spoken:
-                    if stop.is_set():
-                        break
+                for index, audio in enumerate(spoken):
+                    if stop.is_set() or (index and stop.wait(0.4)):
+                        return
                     self.app.mixer.play(audio, stop)
-                    stop.wait(0.4)
             except Exception as e:
                 print(f"reading the question failed: {e!r}", file=sys.stderr)
-                self._post(round_id, self._reading_failed, str(e))
-            self._post(round_id, self._ready)
+                error = str(e)
+            self._post(round_id, self._question_read, stop, error)
 
         self.reader = threading.Thread(target=work, daemon=True)
         self.reader.start()
 
-    def _reading_failed(self, message: str) -> None:
+    def _question_read(self, stop: threading.Event, error: str | None) -> None:
+        if stop.is_set():
+            return
+        self.reading = False
+        if error is None:
+            return self.start_turn()
         self._show_card()
-        self.status.configure(text=f"⚠ Couldn't read the question aloud: {message[:150]}", fg=ORANGE)
+        self.status.configure(text=f"⚠ Couldn't read the question aloud: {error[:150]}", fg=ORANGE)
+        self._retry_turn()
 
-    def _ready(self) -> None:
-        """Waiting for the next player to press Start."""
+    def _retry_turn(self) -> None:
+        """Let the player recover from a question or microphone failure."""
         player = self._player()
         if self.solo:
             key = (self.card.id, self.card.question, self.languages[player])
             if key in self.translations:
-                self._main("Start answering", self.start_turn)
+                self._main("Try answering", self.start_turn)
             else:
                 self._main("Retry question", self.replay)
         else:
-            self._main(f"Start {self.names[player]}  ({LANG_NAMES[self.languages[player]]})",
+            self._main(f"Try answering, {self.names[player]}",
                        self.start_turn)
         set_enabled(self.replay_btn, True)
         set_enabled(self.edit_btn, True)
@@ -876,6 +892,7 @@ class GameScreen(tk.Frame):
         prompt = "Say your answer" if self.solo else f"{self.names[self._player()]}, say your answer"
         self.status.configure(text=f"🔴 {prompt}", fg=RED)
         self._main("Done", self.stop_recording)
+        set_enabled(self.replay_btn, True)
         self._tick(self.round, self.record_started)
 
     def _tick(self, round_id: int, started: float) -> None:
@@ -903,13 +920,13 @@ class GameScreen(tk.Frame):
             self.status.configure(
                 text="⚠ No sound came from the microphone, so that turn didn't count. Check it "
                      "and its permission in System Settings, then try again.", fg=RED)
-            return self._ready()
+            return self._retry_turn()
         self.clips[self._player()] = audio
         self.status.configure(text="")
         if self.solo:
             self.judge_solo()
         elif len(self.clips) < 2:
-            self._ready()
+            self.start_turn()
         else:
             self.judge()
 
