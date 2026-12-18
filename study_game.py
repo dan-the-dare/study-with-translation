@@ -73,15 +73,39 @@ def chosen_collection(store: Store) -> str:
     return saved if saved in options else next(iter(options))
 
 
-def music_button(parent, app: "App") -> tk.Label:
+SAVE_KEY = "⌘S" if sys.platform == "darwin" else "Ctrl+S"
+
+
+def caption(btn: tk.Label, text: str) -> None:
+    hint = f" [{btn.shortcut}]" if text and btn.enabled else ""
+    btn.configure(text=text + hint)
+
+
+class ShortcutFrame(tk.Frame):
+    """Only the visible screen (or its card editor) handles shortcuts."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.shortcuts = {}
+
+    def action(self, parent, key, text, command, primary=False):
+        btn = button(parent, text, command, primary)
+        btn.shortcut = key
+        btn.configure(padx=6, font=("Helvetica", -15))
+        caption(btn, text)
+        self.shortcuts[key] = btn
+        return btn
+
+
+def music_button(screen, parent, app: "App") -> tk.Label:
     def text() -> str:
         return f"♫ Music: {'on' if app.mixer.music_on else 'off'}"
 
     def toggle() -> None:
         app.toggle_music()
-        btn.configure(text=text())
+        caption(btn, text())
 
-    btn = button(parent, text(), toggle)
+    btn = screen.action(parent, "M", text(), toggle)
     return btn
 
 
@@ -120,7 +144,7 @@ class Picker:
             self.on_change()
 
 
-class SetupScreen(tk.Frame):
+class SetupScreen(ShortcutFrame):
     def __init__(self, app: "App"):
         super().__init__(app.root, bg=BG)
         self.app = app
@@ -181,12 +205,12 @@ class SetupScreen(tk.Frame):
         self.saved.pack(anchor="w", pady=(0, 8))
         buttons = tk.Frame(self, bg=BG)
         buttons.pack(anchor="w")
-        self.start_btn = button(buttons, "Start studying", self.start, primary=True)
+        self.start_btn = self.action(buttons, "Enter", "Start studying", self.start, primary=True)
         self.start_btn.pack(side="left")
-        self.reset_btn = button(buttons, "New game state", self.reset_game)
+        self.reset_btn = self.action(buttons, "N", "New game state", self.reset_game)
         self.reset_btn.pack(side="left", padx=(8, 0))
-        button(buttons, "Edit cards", app.show_editor).pack(side="left", padx=8)
-        music_button(buttons, app).pack(side="left")
+        self.action(buttons, "E", "Edit cards", app.show_editor).pack(side="left", padx=8)
+        music_button(self, buttons, app).pack(side="left")
         self._update_mode()
 
     @staticmethod
@@ -230,7 +254,7 @@ class SetupScreen(tk.Frame):
         deck = self.app.store.load_game(
             self.mode.value, collection_id,
             [c.id for c in cards if include_private or not c.private])
-        self.start_btn.configure(text="Resume game" if deck else "Start studying")
+        caption(self.start_btn, "Resume game" if deck else "Start studying")
         set_enabled(self.reset_btn, self.app.store.has_game(self.mode.value, collection_id))
         left = len(deck.queue) if deck else 0
         self.saved.configure(
@@ -270,7 +294,7 @@ class SetupScreen(tk.Frame):
                                tuple(names), include_private, collection_id)
 
 
-class EditorScreen(tk.Frame):
+class EditorScreen(ShortcutFrame):
     """Lists the saved cards; the fields below add a new one or edit the selected one."""
 
     def __init__(self, app: "App"):
@@ -283,7 +307,7 @@ class EditorScreen(tk.Frame):
         header = tk.Frame(self, bg=BG)
         header.pack(fill="x")
         label(header, "Flash cards", 24, bold=True).pack(side="left")
-        button(header, "◀ Back", self.back).pack(side="right")
+        self.action(header, "Esc", "◀ Back", self.back).pack(side="right")
 
         chooser = tk.Frame(self, bg=BG)
         chooser.pack(fill="x", pady=(10, 0))
@@ -300,7 +324,7 @@ class EditorScreen(tk.Frame):
         # Packed from the bottom up so the card list takes whatever height is left.
         buttons = tk.Frame(self, bg=BG)
         buttons.pack(side="bottom", fill="x", pady=(10, 0))
-        self.save_btn = button(buttons, "Add card", self.save, primary=True)
+        self.save_btn = self.action(buttons, SAVE_KEY, "Add card", self.save, primary=True)
         self.save_btn.pack(side="left")
         button(buttons, "New card", self.clear).pack(side="left", padx=8)
         self.delete_btn = button(buttons, "Delete", self.delete)
@@ -465,7 +489,7 @@ class EditorScreen(tk.Frame):
         self.seconds.insert(0, str(card.seconds if card else DEFAULT_SECONDS))
         self._set_private(card.private if card else True)
         self.card_collection.set(str(card.collection_id if card else self.shown))
-        self.save_btn.configure(text="Save changes" if card else "Add card")
+        caption(self.save_btn, "Save changes" if card else "Add card")
         set_enabled(self.delete_btn, card is not None)
 
     def _unsaved(self) -> bool:
@@ -532,7 +556,7 @@ class EditorScreen(tk.Frame):
             self.app.show_setup()
 
 
-class CardFix(tk.Frame):
+class CardFix(ShortcutFrame):
     """Covers the game to correct the current card's question or answer."""
 
     def __init__(self, game: "GameScreen", card: Card):
@@ -544,8 +568,8 @@ class CardFix(tk.Frame):
 
         buttons = tk.Frame(self, bg=BG)
         buttons.pack(fill="x", pady=(12, 0))
-        button(buttons, "Save changes", self.save, primary=True).pack(side="left")
-        button(buttons, "Cancel", game.close_fix).pack(side="left", padx=8)
+        self.action(buttons, SAVE_KEY, "Save changes", self.save, primary=True).pack(side="left")
+        self.action(buttons, "Esc", "Cancel", game.close_fix).pack(side="left", padx=8)
         self.note = label(buttons, "", fg=ORANGE)
         self.note.pack(side="left", padx=12)
 
@@ -579,7 +603,7 @@ class CardFix(tk.Frame):
         self.game.card_fixed(store.card(self.card.id))
 
 
-class GameScreen(tk.Frame):
+class GameScreen(ShortcutFrame):
     """One run through the deck.
 
     Each round reads the question, records each player's turn, then grades the answers.
@@ -620,20 +644,21 @@ class GameScreen(tk.Frame):
         header = tk.Frame(self, bg=BG)
         header.pack(fill="x")
         self.score = label(header, "", 18, bold=True)
-        self.score.pack(side="left")
-        button(header, "Pause game", app.show_setup).pack(side="right")
-        music_button(header, app).pack(side="right", padx=8)
+        self.action(header, "Esc", "Pause game", app.show_setup).pack(side="right")
+        music_button(self, header, app).pack(side="right", padx=8)
+        self.score.pack(side="left", fill="x", expand=True)
+        self.score.bind("<Configure>", lambda e: self.score.configure(wraplength=max(100, e.width)))
 
         footer = tk.Frame(self, bg=BG)
         footer.pack(side="bottom", fill="x", pady=(8, 0))
-        self.main_btn = button(footer, "", lambda: None, primary=True)
+        self.main_btn = self.action(footer, "Space", "", lambda: None, primary=True)
         self.main_btn.pack(side="left")
-        self.replay_btn = button(footer, "🔊 Replay", self.replay)
+        self.replay_btn = self.action(footer, "R", "🔊 Replay", self.replay)
         self.replay_btn.pack(side="left", padx=8)
-        self.edit_btn = button(footer, "✎ Edit card", self.edit_card)
+        self.edit_btn = self.action(footer, "E", "✎ Edit card", self.edit_card)
         self.edit_btn.pack(side="left")
         # Shown only after a miss, for when the game misunderstood.
-        self.override_btn = button(footer, "✔ Mark as correct", self.mark_correct)
+        self.override_btn = self.action(footer, "C", "✔ Mark as correct", self.mark_correct)
         self.status = label(self, "", 15, GREY)
         self.status.pack(side="bottom", fill="x")
         self.status.bind("<Configure>",
@@ -715,8 +740,8 @@ class GameScreen(tk.Frame):
 
     def _main(self, text: str, command=None) -> None:
         self.main_btn.command = command
-        self.main_btn.configure(text=text)
         set_enabled(self.main_btn, command is not None)
+        caption(self.main_btn, text)
 
     def _show_score(self) -> None:
         left = len(self.deck.queue)
@@ -1068,9 +1093,45 @@ class App:
         self.root, self.store, self.ai, self.microphones = root, store, ai, microphones
         self.mixer = mixer
         self.name_voices: dict[str, np.ndarray] = {}  # player name -> the name spoken
-        self.screen: tk.Frame | None = None
+        self.screen: ShortcutFrame | None = None
         self.game_args: tuple | None = None
+        self.held_keys = set()
+        root.bind("<KeyPress>", self.key_press)
+        root.bind("<KeyRelease>", lambda event: self.held_keys.discard(event.keycode))
+        root.bind("<FocusOut>", self.focus_out)
         self.show_setup()
+
+    def focus_out(self, event):
+        if event.widget is self.root:
+            self.held_keys.clear()
+
+    def key_press(self, event):
+        if event.keycode in self.held_keys or self.root.grab_current() is not None:
+            return
+        self.held_keys.add(event.keycode)
+        screen = self.screen
+        if isinstance(screen, GameScreen) and screen.fix is not None:
+            screen = screen.fix
+        key = event.keysym
+        modifiers = event.state & (0x04 | 0x08 | 0x20000)  # Control, Mod1, Windows Alt
+        if modifiers:
+            save_modifier = 0x08 if sys.platform == "darwin" else 0x04
+            if key.lower() != "s" or modifiers != save_modifier:
+                return
+            shortcut = SAVE_KEY
+        elif key in ("Return", "KP_Enter"):
+            shortcut = "Enter"
+        elif key == "Escape":
+            shortcut = "Esc"
+        elif isinstance(event.widget, (tk.Entry, tk.Text)) and event.widget["state"] != "disabled":
+            return
+        else:
+            shortcut = "Space" if key == "space" else key.upper()
+
+        btn = screen.shortcuts.get(shortcut)
+        if btn and btn.enabled and btn.winfo_viewable():
+            btn.command()
+            return "break"
 
     def name_voice(self, name: str) -> np.ndarray | None:
         """The player's name spoken aloud, or None if it can't be made. Any thread."""

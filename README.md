@@ -18,6 +18,20 @@ Set `OPENAI_API_KEY` in the environment or in a `.env` file in this folder.
 3. The game shuffles the cards and reads each question aloud in the chosen language or languages. The first turn starts automatically after the reading. In two-player mode, the game calls each player by name and starts their timer after the chime. Answer aloud before time runs out, or choose **Done** to finish early. The second turn starts automatically when the first ends. **🔊 Replay** reads the question again and restarts the current turn.
 4. In solo mode, you earn a point when your answer matches the card in meaning. In two-player mode, both answers must match the card and agree with each other. Missed cards return later, and the game ends when every card has earned a point.
 
+**Keyboard controls** — Press **Enter** to start or resume. During play, press **Space** for the current main action, including Done, Retry, Next card, See the score, or Play again.
+
+| Key | Action |
+| --- | --- |
+| R | Replay the question and restart the turn |
+| C | Mark a missed card as correct |
+| E | Edit the current card, or open the card editor from setup |
+| M | Toggle music |
+| Esc | Pause, cancel a card correction, or go back from the editor |
+| ⌘S on Mac, Ctrl+S elsewhere | Save in either card editor |
+| N | Start a new game state from setup after confirmation |
+
+Only visible, enabled buttons respond. Letters and spaces work normally while typing.
+
 If the game misunderstood an answer, choose **✔ Mark as correct** on the result before moving on. The miss becomes a point, and the card doesn't come back. With two players, this awards the point for the whole card.
 
 An unfinished game is saved as you play. If the app closes, or you choose **Pause game**, open it again and select **Resume game** to keep the score and the remaining cards; the card you were on starts over from the first turn. One-player and two-player games are saved separately, and so is each collection's. Cards added in the meantime join the game. To start over, choose **New game state**.
